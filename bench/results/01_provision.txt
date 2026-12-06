@@ -1,0 +1,10 @@
+
+## Provisioning 2000 databases through VirtualDB.open/3 (8 at a time)
+
+  create (reserve, create, grant, verify):     n=  2000  p50   211.7  p95   273.3  p99   299.1  max   332.2 ms
+  throughput:                                  38.1 databases/s
+
+## Schema: 10 tables and 20 rows per database (16 at a time)
+
+  CREATE TABLE through the gateway:            n= 20000  p50    96.3  p95   137.3  p99   195.9  max   444.5 ms
+  total:                                       128.1 s

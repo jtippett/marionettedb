@@ -306,6 +306,17 @@ defmodule VirtualDB.Executor do
     Error.new(:outcome_unknown, "COMMIT was interrupted: " <> sanitize(message, name), code)
   end
 
+  # The server-wide allowance of temporary space is used up, mostly by other
+  # tenants. It is not this database's quota, and it clears by itself.
+  defp classify(%{error: {:engine, 202, _}}, mode, _kind, _name) do
+    Error.new(
+      :busy,
+      if(mode == :transaction, do: "the transaction was rolled back: ", else: "") <>
+        "the server is short of working space for large queries at the moment; try again shortly",
+      202
+    )
+  end
+
   defp classify(%{phase: phase, error: {:engine, code, message}}, mode, _kind, name) do
     prefix =
       case {mode, phase} do
@@ -320,7 +331,7 @@ defmodule VirtualDB.Executor do
   defp category(code, _) when code in [1044, 1045, 1142, 1143, 1227, 1370], do: :forbidden
   defp category(code, _) when code in [1317, 1969, 3024], do: :timeout
   defp category(code, _) when code in [1205, 1213], do: :conflict
-  defp category(code, _) when code in [201, 202, 1114, 1153], do: :quota_exceeded
+  defp category(code, _) when code in [201, 1114, 1153], do: :quota_exceeded
   defp category(code, _) when code in @busy_codes, do: :busy
 
   defp category(1290, message),

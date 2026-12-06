@@ -1,0 +1,10 @@
+
+## 32 ordinary tenants beside 32 abusive writers, 60 s
+
+  ordinary tenants:                            n=  9538  p50     7.6  p95    51.1  p99   115.9  max   359.6 ms
+
+  abuser:
+       1 x busy (nil): the database is busy with another request; try again shortly
+       1 x outcome_unknown (nil): the connection was lost before the server confirmed the change; it may or may not have been applied
+       1 x outcome_unknown (nil): the time limit was exceeded and the server did not confirm whether the change was applied; check before retryi
+       1 x timeout (1317): Query execution was interrupted

@@ -1,0 +1,8 @@
+
+## 500 active databases at 2 requests per second each, 5 minutes, maintenance every 30 s
+
+  minute 1:                                    n= 59864  p50     3.6  p95     4.7  p99     5.8  max   155.9 ms  BEAM 71 MiB (binaries 0)  processes 178  server 7.669GB
+  minute 2:                                    n= 59870  p50     3.6  p95     4.6  p99     5.2  max    14.6 ms  BEAM 69 MiB (binaries 0)  processes 178  server 7.689GB
+  minute 3:                                    n= 59870  p50     3.6  p95     4.6  p99     5.2  max     9.5 ms  BEAM 75 MiB (binaries 0)  processes 178  server 7.706GB
+  minute 4:                                    n= 59876  p50     3.6  p95     4.6  p99     5.2  max     8.7 ms  BEAM 77 MiB (binaries 0)  processes 178  server 7.724GB
+  minute 5:                                    n= 59890  p50     3.6  p95     4.6  p99     5.2  max     9.1 ms  BEAM 77 MiB (binaries 0)  processes 178  server 7.742GB

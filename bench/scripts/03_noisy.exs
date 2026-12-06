@@ -72,4 +72,8 @@ for count <- [8, 16, 32], kind <- [:cpu, :spill, :sort, :write, :mixed] do
   run.("#{count} abusers, #{kind}:", count, kind)
 end
 
-for {ctx, db} <- abusers, do: VirtualDB.query(db, ctx, "DROP TABLE IF EXISTS junk")
+Process.sleep(12_000)
+
+for {ctx, db} <- abusers do
+  {:ok, _} = VirtualDB.query(db, ctx, "DROP TABLE IF EXISTS junk")
+end

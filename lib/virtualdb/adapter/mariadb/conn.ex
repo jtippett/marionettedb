@@ -36,7 +36,11 @@ defmodule VirtualDB.Adapter.MariaDB.Conn do
         password: password,
         database: database,
         connect_timeout: host.connect_timeout,
-        handshake_timeout: host.connect_timeout
+        handshake_timeout: host.connect_timeout,
+        # Commands are small and often sent back to back (closing one statement, then
+        # preparing the next). Without this each such pair waits about 40 ms for the
+        # server's delayed acknowledgement.
+        socket_options: [nodelay: true]
       ] ++
         case VirtualDB.Host.ssl_options(host) do
           false -> []

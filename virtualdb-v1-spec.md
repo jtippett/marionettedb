@@ -491,7 +491,21 @@ Include steady state, the period just after restart, and sustained runs.
 
 At 50,000 databases: provisioning ran at 36 databases per second throughout; a clean restart took 4 seconds; recovery after a kill under write load took 6.5 seconds and lost none of 310,283 acknowledged inserts; a full physical backup took 405 seconds for 44 GB. The server holds one open file per open table, up to its configured limit of 100,000.
 
-These numbers are from nearly empty databases with one short run. Not yet measured: realistic data volumes, sustained mixed load over hours, behaviour when the working set exceeds the buffer pool, and anything above 50,000 databases.
+**Library benchmark** ([bench/RESULTS.md](bench/RESULTS.md)), same machine, driving the library itself with 52,000 databases on the server:
+
+| Measure | Result |
+|---|---|
+| Gateway overhead on a request | None measurable: within 0.1 ms of bare driver calls at every load |
+| Read p95, 1,000 databases active at 2 requests per second each | 7.1 ms (inserts 11.9 ms) |
+| Ceiling | About 3,000 logins per second; past it p95 rises to 70 ms and then 450 ms |
+| Ordinary tenants' p95 beside 32 abusive tenants | 25 to 55 ms depending on the abuse; p99 up to 157 ms |
+| Sustained mixed load, 1,000 requests per second for 5 minutes | p95 4.6 ms, no errors, gateway memory flat at about 75 MiB |
+| Server killed under load through the gateway | 100,347 acknowledged inserts, none lost; serving again 4.9 s after the kill |
+| Reconciling the whole host | 6.8 s |
+
+The latency target holds at paced load. It does not hold when every tenant reconnects as fast as it can, which is the case the review measured; that ceiling is the server's login rate and is the argument for idle connection caching after v1.
+
+These numbers are from nearly empty databases with short runs. Not yet measured: realistic data volumes, sustained mixed load over hours, behaviour when the working set exceeds the buffer pool, and anything above 50,000 databases.
 
 **Targets for v1**, now grounded in measurement: 10,000 databases of 10 tables each with 100 concurrently active on one host of this class; p95 for a simple request, including connection, under 20 ms on a same-region network; crash recovery under 60 seconds; under the abusive-tenant test, other tenants' p95 stays under 100 ms. Set the default placement capacity at 10,000 databases per host until the unmeasured cases above are covered. Make no claim about 100,000 databases per host without data.
 
@@ -530,7 +544,13 @@ These numbers are from nearly empty databases with one short run. Not yet measur
      - admin SQL replaced placeholders inside string literals, did not check parameters, and did not audit databases named directly;
      - the start-up check did not test the cancellation account.
    - *Still open from that review:* master-key rotation has no mechanism; the 20 ms added-latency target is unsupported at high parallelism (63 ms at the 95th percentile with 64 tenants connecting at once); the noisy-neighbour test did not use server cursors, so temporary-space exhaustion by several tenants at once is unmeasured; the reconciler does not check per-account statement time or table-level grants.
-4. **Hardening and release.** Fault injection, adversarial and fuzz testing, full capacity benchmark, runbooks, independent review, documentation, example application, Hex packaging.
+4. **Hardening and release. In progress.**
+   - *Done:* fault injection; verified TLS; the capacity benchmark above; the filter fuzz at 20,000 candidates; one independent review and its fixes.
+   - *Fault injection* breaks or stalls the connection at every point of a write, a transaction, a schema change, a creation and a purge, and checks what the caller was told against what the server did. No case gave a wrong answer or ran anything twice. It found two faults, now fixed: a registry outage raised an exception instead of returning an error, and a caller killed mid-statement left the statement running on the server until the account's own time limit.
+   - *The benchmark* found a third: without `TCP_NODELAY`, every multi-statement request stalled twice for 40 ms. Fixing it took transaction p95 from 86 ms to under 5 ms.
+   - *TLS* always verifies the server certificate and host name. Turning that off needs an explicit `allow_insecure_tls`.
+   - *Known and accepted:* one tenant can still cause another's large read to fail by helping exhaust the server-wide temporary-space limit. It happened twice in 3,169 requests under 32 abusive writers and is reported as `:busy`. Nothing limits a tenant's write rate except the statement deadline and the soft quota.
+   - *Not done:* master-key rotation; a gateway on a separate machine and more than one gateway node; runs of hours; runbooks; example application; Hex packaging; a second review of the changes made since the first.
 
 **After v1:** multiple hosts and placement, idle connection caching, import and cloning, asynchronous export, a PostgreSQL adapter.
 

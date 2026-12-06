@@ -3,7 +3,7 @@ import Bench
 minutes = String.to_integer(System.get_env("MINUTES", "10"))
 active = String.to_integer(System.get_env("ACTIVE", "500"))
 start(maintenance_interval_ms: 30_000)
-all = tenants(active)
+all = tenants(active, 100)
 
 work = fn {ctx, db} ->
   case :rand.uniform(100) do

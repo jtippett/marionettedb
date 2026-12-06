@@ -1,7 +1,7 @@
 # Kills the storage host under write load through the gateway and checks every acknowledged insert afterwards.
 import Bench
 start()
-writers = tenants(64)
+writers = tenants(64, 200)
 table = "crash_#{System.os_time(:second)}"
 for {ctx, db} <- writers, do: {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE #{table} (id BIGINT PRIMARY KEY)")
 seq = :counters.new(1, [])
@@ -29,9 +29,10 @@ end)
 samples = load(writers, 40, nil, write)
 killed = receive do: ({:killed, at} -> at)
 rows = :ets.tab2list(log)
-first_ok_after = rows |> Enum.filter(fn {_, _, o, at} -> o == :ok and at > killed end) |> Enum.map(&elem(&1, 3)) |> Enum.min()
+first_refusal = rows |> Enum.filter(fn {_, _, o, _} -> o != :ok end) |> Enum.map(&elem(&1, 3)) |> Enum.min()
+first_ok_after = rows |> Enum.filter(fn {_, _, o, at} -> o == :ok and at > first_refusal end) |> Enum.map(&elem(&1, 3)) |> Enum.min()
 line("requests:", summary(samples))
-line("first success after the kill:", "#{first_ok_after - killed} ms")
+line("from the kill to the first success after it:", "#{first_ok_after - killed} ms")
 
 section("Verification")
 present =

@@ -1,0 +1,24 @@
+
+## Paced load: each active database sends 2 requests per second (15 s each)
+
+  64 active, read:                             n=  1915  p50     3.5  p95     4.4  p99     5.1  max     9.7 ms  128 req/s
+  64 active, insert:                           n=  1918  p50     3.6  p95     4.3  p99     5.1  max     7.3 ms  128 req/s
+  256 active, read:                            n=  7662  p50     3.3  p95     4.1  p99     4.5  max     5.5 ms  511 req/s
+  256 active, insert:                          n=  7664  p50     3.6  p95     4.4  p99     5.0  max     6.4 ms  511 req/s
+  1000 active, read:                           n= 29928  p50     4.2  p95     7.1  p99     9.8  max    18.3 ms  1995 req/s
+  1000 active, insert:                         n= 29938  p50     4.7  p95    11.9  p99    30.3  max    88.7 ms  1996 req/s
+
+## Saturation: each active database sends its next request as soon as the last returns
+
+  1 active, read through gateway:              n=  4867  p50     3.0  p95     3.4  p99     3.7  max     4.3 ms  324 req/s
+  1 active, same read, no gateway:             n=  4956  p50     3.0  p95     3.4  p99     3.6  max     5.1 ms  330 req/s
+  1 active, login and logout only:             n=  5995  p50     2.5  p95     2.8  p99     3.0  max     4.1 ms  400 req/s
+  8 active, read through gateway:              n= 30290  p50     3.8  p95     4.9  p99     5.8  max     9.9 ms  2019 req/s
+  8 active, same read, no gateway:             n= 29776  p50     3.8  p95     5.1  p99     8.0  max    16.3 ms  1985 req/s
+  8 active, login and logout only:             n= 36745  p50     3.2  p95     4.0  p99     4.5  max     6.7 ms  2450 req/s
+  64 active, read through gateway:             n= 42867  p50    10.0  p95    69.5  p99    91.4  max   136.9 ms  2858 req/s
+  64 active, same read, no gateway:            n= 42764  p50     9.9  p95    69.5  p99    92.1  max   135.6 ms  2851 req/s
+  64 active, login and logout only:            n= 46023  p50     7.9  p95    66.8  p99    86.4  max   131.0 ms  3068 req/s
+  256 active, read through gateway:            n= 39966  p50    11.2  p95   445.2  p99   609.1  max   975.1 ms  2664 req/s
+  256 active, same read, no gateway:           n= 40026  p50    11.4  p95   455.4  p99   641.2  max  1003.6 ms  2668 req/s
+  256 active, login and logout only:           n= 45769  p50     9.3  p95   393.2  p99   545.6  max   865.6 ms  3051 req/s

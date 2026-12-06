@@ -1,0 +1,12 @@
+
+## 64 databases inserting through the gateway; the server is killed after 5 s
+
+  requests:                                    n=100347  p50    21.5  p95    37.9  p99    65.8  max   886.0 ms  errors %{unavailable: 93011, outcome_unknown: 4}
+  from the kill to the first success after it: 4892 ms
+
+## Verification
+
+  acknowledged inserts:                        100347
+  acknowledged inserts missing afterwards:     0
+  reported as outcome unknown:                 4, of which 1 were in fact applied
+  refused during the outage:                   %{unavailable: 93011}
