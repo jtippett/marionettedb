@@ -266,8 +266,11 @@ defmodule VirtualDB.Adapter.MariaDB do
     # One scoped query per database. A single query over the whole host takes minutes at scale.
     with_service(host, reader_or_provisioner(host), fn conn ->
       Enum.reduce_while(names, {:ok, %{}}, fn name, {:ok, acc} ->
+        # Space in use: allocated pages less the free ones. Deleting rows frees pages
+        # within seconds; the file itself only shrinks on TRUNCATE or DROP.
         sql =
-          "SELECT COUNT(*), COALESCE(SUM(data_length + index_length), 0) " <>
+          "SELECT COUNT(*), COALESCE(SUM(GREATEST(CAST(data_length + index_length AS SIGNED) - " <>
+            "CAST(data_free AS SIGNED), 0)), 0) " <>
             "FROM information_schema.tables WHERE table_schema = '#{name}'"
 
         case Conn.command(conn, sql) do

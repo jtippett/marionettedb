@@ -22,7 +22,7 @@ defmodule VirtualDB.Policy do
             # Soft quotas, checked by background measurement.
             max_database_bytes: 100 * 1_048_576,
             max_tables: 100,
-            quota_action: :report,
+            quota_action: :restrict,
             stats_batch: 100
 
   @type t :: %__MODULE__{}

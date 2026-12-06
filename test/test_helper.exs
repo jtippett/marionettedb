@@ -47,6 +47,20 @@ File.rm_rf!(TestSupport.export_dir())
     maintenance_interval_ms: nil
   )
 
+# Small soft quotas with the default action (restrict).
+{:ok, quota_registry} = VirtualDB.Registry.Memory.start_link()
+
+{:ok, _} =
+  VirtualDB.start_link(
+    name: VDB.Quota,
+    registry: {VirtualDB.Registry.Memory, quota_registry},
+    host: TestSupport.host_opts(),
+    master_key: TestSupport.master_key(),
+    policy: [max_database_bytes: 2 * 1_048_576, max_tables: 3],
+    registry_ttl_ms: 200,
+    maintenance_interval_ms: nil
+  )
+
 # Tight limits, to exercise deadlines and bounds quickly.
 {:ok, _} =
   VirtualDB.start_link(

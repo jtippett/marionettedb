@@ -30,7 +30,8 @@ defmodule VirtualDB do
     Instance,
     Provisioner,
     Result,
-    Schema
+    Schema,
+    Stats
   }
 
   alias VirtualDB.Registry.Record
@@ -164,7 +165,8 @@ defmodule VirtualDB do
   defp execute(instance, db, context, mode, statements, kind, limits, repaired? \\ false, fresh? \\ false) do
     started = System.monotonic_time()
 
-    with {:ok, record} <- record(instance, db, context, fresh?) do
+    with {:ok, record} <- record(instance, db, context, fresh?),
+         {:ok, record} <- quota(instance, record, statements, true) do
       case Executor.run(instance, record, mode, statements, kind, limits) do
         {:login_refused, _code} when not fresh? ->
           # Our cached record may be stale, or the tenant damaged its own account. Re-read and decide.
@@ -210,6 +212,64 @@ defmodule VirtualDB do
       :error ->
         {:error, Error.new(:not_found, "no such database")}
     end
+  end
+
+  # A database over its soft quota keeps working for reads and for anything
+  # that frees space; statements that would grow it are refused until a
+  # measurement shows it is back under the limit.
+  defp quota(%{policy: %{quota_action: :restrict} = policy} = instance, record, statements, remeasure?) do
+    over = Stats.over(policy, record)
+
+    blocked? =
+      over != [] and
+        Enum.any?(statements, fn {sql, _} ->
+          case Filter.growth(sql) do
+            :none -> false
+            :new_table -> true
+            _ -> :size in over
+          end
+        end)
+
+    cond do
+      not blocked? ->
+        {:ok, record}
+
+      remeasure? and stale?(record.stats_at) ->
+        # The stored measurement may predate a clean-up. Look again before refusing.
+        _ = Stats.measure(instance, [record])
+
+        case Cache.by_id(instance, record.id, fresh: true) do
+          {:ok, fresh} -> quota(instance, fresh, statements, false)
+          :error -> {:error, Error.new(:not_found, "no such database")}
+        end
+
+      true ->
+        {:error, Error.new(:quota_exceeded, quota_message(policy, record, over))}
+    end
+  end
+
+  defp quota(_instance, record, _statements, _remeasure?), do: {:ok, record}
+
+  defp stale?(nil), do: true
+  defp stale?(at), do: DateTime.diff(DateTime.utc_now(), at, :millisecond) > 2_000
+
+  defp quota_message(policy, record, over) do
+    what =
+      Enum.map_join(over, " and ", fn
+        :size ->
+          "its size limit (about #{Float.round(record.size_bytes / 1_048_576, 1)} MiB used of " <>
+            "#{Float.round(policy.max_database_bytes / 1_048_576, 1)} MiB)"
+
+        :tables ->
+          "its table limit (#{record.table_count} of #{policy.max_tables})"
+      end)
+
+    fix =
+      if :size in over,
+        do: "Delete rows or drop tables, then retry; freed space can take a few seconds to register.",
+        else: "Drop a table, then retry."
+
+    "this database is over #{what}. Reads, DELETE, TRUNCATE and DROP still work. " <> fix
   end
 
   defp usable(%Record{state: :ready}), do: :ok

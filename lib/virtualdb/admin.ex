@@ -292,6 +292,7 @@ defmodule VirtualDB.Admin do
       size_bytes: record.size_bytes,
       stats_at: record.stats_at,
       over_quota: Stats.over(instance.policy, record),
+      restricted: instance.policy.quota_action == :restrict and Stats.over(instance.policy, record) != [],
       note: record.last_error
     }
 

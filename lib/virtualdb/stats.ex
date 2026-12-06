@@ -59,6 +59,8 @@ defmodule VirtualDB.Stats do
           %{instance: instance.name, exceeded: exceeded}
         )
 
+        # With :restrict nothing is done here: the gateway reads the stored
+        # measurement and refuses statements that would grow the database.
         if instance.policy.quota_action == :suspend and record.state == :ready do
           reason = "suspended: over the #{Enum.join(exceeded, " and ")} limit"
           result = Lifecycle.suspend(instance, record.id, reason)

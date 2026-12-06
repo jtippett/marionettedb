@@ -43,6 +43,29 @@ defmodule VirtualDB.Filter do
     end
   end
 
+  @doc """
+  How an accepted statement can grow the database: `:data` (adds or rewrites
+  rows), `:new_table`, `:schema` (other DDL that can add storage) or `:none`
+  (reads and statements that only remove). Used to restrict a database that is
+  over its quota. Call it only on statements `classify/1` accepted.
+  """
+  @spec growth(binary()) :: :none | :data | :new_table | :schema
+  def growth(sql) when is_binary(sql) do
+    with {:ok, tokens} <- lex(sql, []) do
+      words = for {:word, w} <- Enum.drop_while(tokens, &(&1 == {:punct, ?(})), do: w
+
+      case words do
+        [w | _] when w in ~w(INSERT REPLACE UPDATE) -> :data
+        [w | _] when w in ~w(DELETE TRUNCATE DROP) -> :none
+        ["CREATE" | rest] -> if "TABLE" in Enum.take(rest, 3), do: :new_table, else: :schema
+        [w | _] when w in ~w(ALTER RENAME) -> :schema
+        _ -> :none
+      end
+    else
+      _ -> :none
+    end
+  end
+
   defp executable_comment?(sql) do
     :binary.match(sql, "/*!") != :nomatch or :binary.match(sql, "/*M!") != :nomatch or
       :binary.match(sql, "/*m!") != :nomatch

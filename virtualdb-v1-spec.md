@@ -353,7 +353,7 @@ Values are the ones used in the spike and are starting points.
 | Temporary disk space, per session | 256 MiB | Server: `max_tmp_session_space_usage` | Yes, with `SET` |
 | Session memory | 64 MiB | Server: `max_session_mem_used` | Yes, with `SET` |
 | CTE recursion depth | 100,000 rows | Server: `max_recursive_iterations` | Yes, with `SET` |
-| Database size and table count | 100 MiB and 100 tables, soft | Periodic measurement; suspension | n/a |
+| Database size and table count | 100 MiB and 100 tables, soft | Periodic measurement; gateway refuses statements that grow the database | n/a |
 
 The last column is why the filter must block `SET` (§7.3). With it blocked, each limit behaved as intended in the spike: a 1.5 GB spill was stopped at 256 MiB in 2 seconds, a 600 MB in-memory temporary table was refused, and runaway recursion stopped at the limit with a warning. With `SET` available, the same tenant removed its limits, took 2.4 GB of server memory, and filled the server-wide temporary allowance for 18 seconds, during which other tenants' spilling queries would fail.
 
@@ -367,7 +367,7 @@ The last column is why the filter must block `SET` (§7.3). With it blocked, eac
 
 **Noisy neighbours.** With 16 abusive tenants each running CPU-heavy joins, disk spills and bulk writes back to back, within their limits, 32 ordinary tenants on the same 16-core host saw p95 request latency rise from 11 ms to 64 ms. Nothing failed. That is the measured cost of sharing a server: latency degrades by a small multiple and does not collapse. Tenants who cannot accept that need a dedicated host.
 
-**Quotas are soft.** Size from `information_schema` is approximate and lags. Measure in the background, block growth for a database over its limit by suspending it, and enforce host-wide disk headroom. Do not describe these as hard quotas.
+**Quotas are soft.** Size from `information_schema` is approximate and lags. Measure in the background, refuse statements that would grow a database over its limit while still allowing reads and clean-up, and enforce host-wide disk headroom. Do not describe these as hard quotas.
 
 ## 8. Connections and OTP structure
 
@@ -504,7 +504,7 @@ These numbers are from nearly empty databases with one short run. Not yet measur
 2. **Safe execution core. Done.** Registry (Ecto and in-memory), authorization context, provisioning with repair, and a `query`/`transaction`/`describe` path with the statement filter, deadlines, cancellation, bounded results and unknown-outcome handling. The isolation suite and the filter fuzz run in the test suite against a real MariaDB. Three open questions from §14 were given working answers so the build could proceed, and remain open for review: the adapter uses `MyXQL.Client` behind one wrapper module with the version pinned; the provisioning credential is configured per host and used only by provisioning and repair, in the same process as the gateway; raw `information_schema` queries are allowed and bounded by the deadline.
 3. **Lifecycle and administration. Done.** Suspend, resume, delete with retention, restore, purge, the reconciler, inventory, inspection, read-only admin SQL, audit and export, with a background worker for purging, size measurement and reconciliation. Choices made while building it, open for review:
    - *Export* is a streaming exporter inside the library, not a dump tool: no binary to install or pin, no shell, no credentials on a command line. A test loads an export with the stock client and compares every table by checksum. Limits: it reads through a server cursor, so a table larger than the server-wide temporary-space limit cannot be exported; and loading a value larger than half `max_allowed_packet` needs that limit raised.
-   - *Soft quotas report by default* and suspend only when the policy says so. Suspending, as §7.4 first proposed, leaves a tenant unable to delete data to get back under its limit.
+   - *Soft quotas restrict growth* instead of suspending. Suspending, as §7.4 first proposed, leaves a tenant unable to delete data to get back under its limit. A database over its size limit keeps reads, `DELETE`, `TRUNCATE` and `DROP`; statements that can grow it return `:quota_exceeded`. Over the table limit only `CREATE TABLE` is refused. This is enforced by the gateway from the stored measurement, and lifts when a new measurement is under the limit. Size is measured as space in use (allocated less free), which was tested: after deleting 90% of a 63 MB table the figure fell to 2 MB within 5 seconds, while the file stayed at 67 MB until `TRUNCATE`. Suspension and report-only remain as policy options.
    - *Delete confirmation* is the database's external key, not a generated token.
    - *Admin SQL* names databases with `{{placeholder}}` markers mapped to IDs, replaced by physical names before the statement runs.
    - *Audit* writes an entry before the action and another after it, and refuses the action if the first cannot be written. The default sink only emits telemetry; a durable Ecto sink is provided.
@@ -521,7 +521,6 @@ These numbers are from nearly empty databases with one short run. Not yet measur
 - Is depending on MyXQL's undocumented low-level client acceptable, or should the needed calls be proposed upstream first (§8)?
 - The provisioning credential is root-equivalent (§7.2). Should the lifecycle worker run as a separate deployment from the query path so the gateway never holds it?
 - What retention window should deletion default to (currently 7 days), and should tenants or only operators be able to restore (currently only operators, through the admin API)?
-- Should a database over its soft quota be suspended, or only reported (currently reported)?
 - An export interrupted by a crash of the calling process leaves the database suspended until an operator resumes it. Is that acceptable, or should the reconciler resume it?
 - Is server-wide status and variable visibility, blocked only by the filter, acceptable to the intended customers?
 - How should the per-node execution budget be set when the number of gateway nodes changes?

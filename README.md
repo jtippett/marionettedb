@@ -94,7 +94,7 @@ admin = VirtualDB.Admin.Context.new(MyApp.VDB,
 
 **Background work.** Each instance runs a worker that purges expired deletions and measures sizes every `maintenance_interval_ms` (60 seconds) and reconciles every `reconcile_interval_ms` (10 minutes). Set either to `nil` to turn it off. Every node may run one.
 
-**Quotas are soft.** A database over `max_database_bytes` or `max_tables` is flagged in the inventory (`over_quota`). With `quota_action: :suspend` in the policy it is suspended instead; the default is `:report`, because a suspended tenant cannot delete data to get back under its limit.
+**Quotas are soft.** A database measured over `max_database_bytes` is restricted: reads, `DELETE`, `TRUNCATE` and `DROP` keep working, and statements that add or rewrite data or schema return `:quota_exceeded` with a message telling the agent how to free space. Over `max_tables`, only `CREATE TABLE` is refused. The restriction lifts by itself once a measurement shows the database back under its limit; a refused statement triggers a fresh measurement, at most every 2 seconds. Size means space in use (allocated less free), so deleting rows counts within a few seconds, although the file on disk only shrinks on `TRUNCATE` or `DROP`. A tenant can overshoot between background measurements, and other nodes pick up a new measurement within the registry cache time (5 seconds). `quota_action` can also be `:suspend` or `:report`.
 
 **Restoring an export.** The dump names no database. Load it into an empty one with the stock client:
 
