@@ -6,11 +6,30 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 name=virtualdb-test
 if [ "${1:-}" = "fresh" ]; then docker rm -f "$name" >/dev/null 2>&1 || true; fi
+
+# A private certificate authority and a server certificate for "localhost", so the
+# suite verifies TLS the way production must. A second authority is for the failure tests.
+tls="$here/tls"
+if [ ! -f "$tls/server-cert.pem" ]; then
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  mkdir -p "$tls"
+  for ca in ca other-ca; do
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=VirtualDB test $ca" \
+      -keyout "$tls/$ca-key.pem" -out "$tls/$ca.pem" >/dev/null 2>&1
+  done
+  openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" \
+    -keyout "$tls/server-key.pem" -out "$tls/server.csr" >/dev/null 2>&1
+  printf 'subjectAltName=DNS:localhost\n' > "$tls/san.cnf"
+  openssl x509 -req -in "$tls/server.csr" -CA "$tls/ca.pem" -CAkey "$tls/ca-key.pem" -CAcreateserial \
+    -days 3650 -extfile "$tls/san.cnf" -out "$tls/server-cert.pem" >/dev/null 2>&1
+  chmod 644 "$tls"/*.pem
+fi
 if ! docker ps --format '{{.Names}}' | grep -qx "$name"; then
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker run -d --name "$name" -p 127.0.0.1:3307:3306 \
     -e MARIADB_ROOT_PASSWORD=test-root -e MARIADB_ROOT_HOST=% \
     -v "$here/my.cnf":/etc/mysql/conf.d/virtualdb.cnf:ro \
+    -v "$tls":/etc/mysql/tls:ro \
     mariadb:12.3.4 >/dev/null
 fi
 for _ in $(seq 1 120); do

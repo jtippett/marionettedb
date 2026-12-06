@@ -3,7 +3,8 @@ alias VirtualDB.TestSupport
 # The suite needs a real MariaDB: run test/support/db.sh first.
 {:ok, _} =
   VirtualDB.TestRepo.start_link(
-    hostname: "127.0.0.1",
+    hostname: "localhost",
+    ssl: [cacertfile: VirtualDB.TestSupport.tls_file("ca.pem")],
     port: 3307,
     username: "root",
     password: "test-root",

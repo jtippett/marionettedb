@@ -4,7 +4,11 @@ defmodule VirtualDB.Host do
 
     * `:id` - stable identifier, stored in the registry and mixed into derived credentials.
     * `:hostname`, `:port` - the MariaDB endpoint.
-    * `:ssl` - options for `:ssl`, or `false`. Production must verify the server certificate.
+    * `:ssl` - options for `:ssl`. The server's certificate and host name are always
+      verified: against `:cacertfile` or `:cacerts` if given, otherwise against the
+      operating system's trusted authorities. Tenant passwords and the provisioning
+      credential cross this link, so `ssl: false` and `verify: :verify_none` are refused
+      unless `:allow_insecure_tls` is set, which is for tests and never for production.
     * `:account_host` - the host part of tenant accounts (`'name'@'<account_host>'`),
       normally the gateway network pattern.
     * `:provisioner` - `[username:, password:]`. This account is equivalent to root on the host.
@@ -22,6 +26,7 @@ defmodule VirtualDB.Host do
     :reader,
     port: 3306,
     ssl: [],
+    allow_insecure_tls: false,
     account_host: "%",
     connect_timeout: 5_000
   ]
@@ -33,7 +38,29 @@ defmodule VirtualDB.Host do
     host = struct!(__MODULE__, opts)
     host.account_host =~ ~r/\A[A-Za-z0-9_.:%-]+\z/ or raise ArgumentError, "invalid :account_host"
     host.id =~ ~r/\A[A-Za-z0-9_.-]+\z/ or raise ArgumentError, "invalid host :id"
+
+    verified?(host.ssl) or host.allow_insecure_tls == true or
+      raise ArgumentError,
+            "the storage host connection must verify the server certificate: remove ssl: false or " <>
+              "verify: :verify_none, or set allow_insecure_tls: true for a test environment"
+
     host
+  end
+
+  defp verified?(false), do: false
+  defp verified?(opts) when is_list(opts), do: Keyword.get(opts, :verify, :verify_peer) == :verify_peer
+  defp verified?(_), do: false
+
+  @doc false
+  # The options handed to the driver. Without an explicit trust store the system's is used.
+  def ssl_options(%__MODULE__{ssl: false}), do: false
+
+  def ssl_options(%__MODULE__{ssl: opts}) do
+    explicit? = Keyword.has_key?(opts, :cacertfile) or Keyword.has_key?(opts, :cacerts)
+
+    if explicit? or Keyword.get(opts, :verify) == :verify_none,
+      do: opts,
+      else: Keyword.put(opts, :cacerts, :public_key.cacerts_get())
   end
 end
 

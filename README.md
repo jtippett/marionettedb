@@ -2,7 +2,7 @@
 
 Private, persistent SQL databases on a shared MariaDB server: one real database and one restricted account per logical key, for example one per AI conversation thread. Agents write native MariaDB SQL; the application never handles credentials, physical names or connections.
 
-**Status:** in development. Phases 2 and 3 of the [specification](virtualdb-v1-spec.md) are implemented: the safe execution core, and lifecycle and administration. Hardening (fault injection, the full capacity benchmark, runbooks, independent security review) is not done. Not ready for production.
+**Status:** in development. Phases 2 and 3 of the [specification](virtualdb-v1-spec.md) are implemented: the safe execution core, and lifecycle and administration. Hardening is under way: fault injection, verified TLS, a capacity benchmark and one independent review are done; runbooks, master-key rotation, multi-node testing and packaging are not. Not ready for production.
 
 ```elixir
 children = [
@@ -135,6 +135,25 @@ CREATE USER 'vdb_cancel'@'<gateway>' IDENTIFIED BY '…' REQUIRE SSL;
 GRANT CONNECTION ADMIN ON *.* TO 'vdb_cancel'@'<gateway>';
 ```
 
+**TLS.** Every connection to the storage host is encrypted, and the server's certificate and host name are verified: against `ssl: [cacertfile: …]` if given, otherwise against the operating system's trusted authorities. Tenant passwords and the provisioning credential cross this link. `ssl: false` and `verify: :verify_none` are refused unless the host also sets `allow_insecure_tls: true`, which exists for test environments. The server must present a certificate that names the host the gateway connects to (`ssl_cert` and `ssl_key` in the server configuration).
+
+## When things fail
+
+Every call returns `{:ok, value}` or `{:error, %VirtualDB.Error{}}`; none raises because a dependency is down.
+
+| Failure | What callers see | What happens next |
+|---|---|---|
+| Connection lost before a write was sent, or before `COMMIT` | `:unavailable`, with "not applied" | Nothing was changed. Safe to retry |
+| Connection lost after a write or `COMMIT` was sent | `:outcome_unknown` | The change is either wholly applied or not at all. The gateway never retries; the caller must check |
+| Server stops answering | `:timeout` if the server confirms it stopped the statement, otherwise `:outcome_unknown` for writes | The session is killed after the deadline plus `cancel_grace_ms`. A caller never waits longer |
+| Storage host down | `:unavailable` | Suspend, resume and delete are recorded in the registry and refuse requests on this node at once; the reconciler applies them to the host when it is back |
+| Registry down | Databases used within the last `registry_ttl_ms` (5 s) keep working; then `:unavailable` | Nothing to repair |
+| Node at `max_concurrent_executions` | `:busy` after `busy_wait_ms` | Clears by itself |
+| The calling process is killed mid-statement | (no caller) | The server session is ended at once |
+| A worker dies while creating or purging a database | `:unavailable` for that call | The next `open/3` with `create: true` finishes a creation; the maintenance worker finishes a purge |
+
+These are tested by breaking the connection at every point of a write, a transaction, a schema change, a creation and a purge in turn ([test/fault_test.exs](test/fault_test.exs)).
+
 ## Registry
 
 With Ecto, add a migration that calls `VirtualDB.Registry.Ecto.Migration.up/0` and `VirtualDB.Audit.Ecto.Migration.up/0`, and configure `registry: {VirtualDB.Registry.Ecto, MyApp.Repo}` and `audit: {VirtualDB.Audit.Ecto, MyApp.Repo}`. Without an `:audit` option, audit entries are only emitted as telemetry events and nothing is kept. The registry belongs in the application's own database, not on the tenant storage host.
@@ -148,6 +167,8 @@ test/support/db.sh      # start the test server (add "fresh" to recreate it)
 mix test
 FUZZ_CANDIDATES=100000 mix test test/filter_fuzz_test.exs   # the long fuzz run
 ```
+
+`db.sh` generates a private certificate authority and a server certificate for `localhost` on first use, so the suite connects with verified TLS. The capacity benchmark is in [bench/](bench/); its results are in [bench/RESULTS.md](bench/RESULTS.md).
 
 ## Layout
 

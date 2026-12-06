@@ -37,7 +37,11 @@ defmodule VirtualDB.Adapter.MariaDB.Conn do
         database: database,
         connect_timeout: host.connect_timeout,
         handshake_timeout: host.connect_timeout
-      ] ++ if(host.ssl == false, do: [], else: [ssl: host.ssl])
+      ] ++
+        case VirtualDB.Host.ssl_options(host) do
+          false -> []
+          ssl -> [ssl: ssl]
+        end
 
     try do
       case Client.connect(opts) do

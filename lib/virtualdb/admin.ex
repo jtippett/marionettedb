@@ -181,6 +181,87 @@ defmodule VirtualDB.Admin do
     end
   end
 
+  # ---- registry outages ---------------------------------------------------
+  # Every public call answers with a tagged tuple even when the registry is down.
+
+  defoverridable list: 2,
+                 get: 2,
+                 stats: 2,
+                 describe: 2,
+                 query: 4,
+                 suspend: 2,
+                 resume: 2,
+                 delete: 3,
+                 restore: 2,
+                 export: 3,
+                 reconcile: 1
+
+  def list(a0, a1) do
+    super(a0, a1)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
+
+  def get(a0, a1) do
+    super(a0, a1)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
+
+  def stats(a0, a1) do
+    super(a0, a1)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
+
+  def describe(a0, a1) do
+    super(a0, a1)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
+
+  def query(a0, a1, a2, a3) do
+    super(a0, a1, a2, a3)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
+
+  def suspend(a0, a1) do
+    super(a0, a1)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
+
+  def resume(a0, a1) do
+    super(a0, a1)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
+
+  def delete(a0, a1, a2) do
+    super(a0, a1, a2)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
+
+  def restore(a0, a1) do
+    super(a0, a1)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
+
+  def export(a0, a1, a2) do
+    super(a0, a1, a2)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
+
+  def reconcile(a0) do
+    super(a0)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
+
   # ---- helpers -----------------------------------------------------------
 
   defp operate(context, action, id, fun) do

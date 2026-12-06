@@ -7,3 +7,10 @@
 erl_crash.dump
 /spike/results/tenants.txt
 /doc/
+
+# Benchmark harness
+/bench/_build/
+/bench/deps/
+
+# Generated test certificates
+/test/support/tls/

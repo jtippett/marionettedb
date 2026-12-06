@@ -6,15 +6,18 @@ defmodule VirtualDB.TestSupport do
   def host_opts do
     [
       id: "test-host",
-      hostname: "127.0.0.1",
+      # The test server's certificate names "localhost"; see test/support/db.sh.
+      hostname: "localhost",
       port: 3307,
-      ssl: [verify: :verify_none],
+      ssl: [cacertfile: tls_file("ca.pem")],
       account_host: "%",
       provisioner: [username: "vdb_prov", password: "prov-pw"],
       canceller: [username: "vdb_cancel", password: "cancel-pw"],
       reader: [username: "vdb_reader", password: "reader-pw"]
     ]
   end
+
+  def tls_file(name), do: Path.join([__DIR__, "tls", name])
 
   def master_key, do: "test-master-key-test-master-key-0123456789"
 
@@ -74,4 +77,32 @@ defmodule VirtualDB.TestSupport do
 
   def unique(prefix \\ "k"),
     do: "#{prefix}-#{System.unique_integer([:positive])}-#{:rand.uniform(1_000_000_000)}"
+end
+
+defmodule VirtualDB.TestSupport.FlakyRegistry do
+  @moduledoc false
+  # The in-memory registry behind a switch: while the flag is set every call raises,
+  # as a registry whose database cannot be reached does.
+  @behaviour VirtualDB.Registry
+  alias VirtualDB.Registry.Memory
+
+  for {name, arity} <- [
+        fetch: 3,
+        fetch_by_id: 2,
+        insert: 2,
+        update: 4,
+        count_live: 2,
+        touch: 2,
+        list: 2,
+        stats_candidates: 2,
+        put_stats: 3
+      ] do
+    args = Macro.generate_arguments(arity - 1, __MODULE__)
+
+    @impl true
+    def unquote(name)({memory, flag}, unquote_splicing(args)) do
+      if :atomics.get(flag, 1) == 1, do: raise(RuntimeError, "registry connection refused")
+      apply(Memory, unquote(name), [memory, unquote_splicing(args)])
+    end
+  end
 end

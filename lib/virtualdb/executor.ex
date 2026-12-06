@@ -133,7 +133,16 @@ defmodule VirtualDB.Executor do
   defp with_deadline(instance, kind, limits, fun) do
     caller = self()
     tag = make_ref()
-    task = Task.Supervisor.async_nolink(instance.tasks, fn -> fun.(&send(caller, {tag, &1})) end)
+
+    task =
+      Task.Supervisor.async_nolink(instance.tasks, fn ->
+        watcher = watch(instance, caller, self())
+
+        fun.(fn connection_id ->
+          send(watcher, {:connected, connection_id})
+          send(caller, {tag, connection_id})
+        end)
+      end)
 
     result =
       case Task.yield(task, limits.timeout_ms) do
@@ -144,6 +153,32 @@ defmodule VirtualDB.Executor do
 
     flush(tag)
     result
+  end
+
+  # The caller enforces the deadline. If the caller itself is killed, nobody
+  # would: this process ends the worker and its server session instead of
+  # leaving the statement to run to the account's own time limit.
+  defp watch(instance, caller, worker) do
+    spawn(fn ->
+      caller_ref = Process.monitor(caller)
+      worker_ref = Process.monitor(worker)
+      watching(instance, worker, caller_ref, worker_ref, nil)
+    end)
+  end
+
+  defp watching(instance, worker, caller_ref, worker_ref, connection_id) do
+    receive do
+      {:connected, id} ->
+        watching(instance, worker, caller_ref, worker_ref, id)
+
+      {:DOWN, ^worker_ref, _, _, _} ->
+        :ok
+
+      {:DOWN, ^caller_ref, _, _, _} ->
+        Process.exit(worker, :kill)
+        if connection_id, do: instance.adapter.cancel(instance.host, connection_id, :connection)
+        :telemetry.execute([:virtualdb, :execute, :orphaned], %{count: 1}, %{instance: instance.name})
+    end
   end
 
   defp retry(instance, record, mode, statements, kind, limits, busy_until) do

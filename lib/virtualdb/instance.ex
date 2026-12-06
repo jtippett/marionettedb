@@ -30,7 +30,15 @@ defmodule VirtualDB.Instance do
     end
   end
 
-  def registry(%__MODULE__{registry: {module, handle}}, fun, args), do: apply(module, fun, [handle | args])
+  def registry(%__MODULE__{registry: {module, handle}}, fun, args) do
+    apply(module, fun, [handle | args])
+  rescue
+    # A registry that cannot be reached raises whatever its client raises. The
+    # public API turns this into an :unavailable error instead of a crash.
+    error -> reraise VirtualDB.RegistryError, [operation: fun, reason: error], __STACKTRACE__
+  catch
+    :exit, reason -> raise VirtualDB.RegistryError, operation: fun, reason: reason
+  end
 
   def secret(%__MODULE__{} = instance, record) do
     VirtualDB.Credentials.derive(

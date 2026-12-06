@@ -186,6 +186,35 @@ defmodule VirtualDB do
     end
   end
 
+  # ---- registry outages ---------------------------------------------------
+  # Every public call answers with a tagged tuple even when the registry is down.
+
+  defoverridable open: 3, query: 5, transaction: 4, describe: 2
+
+  def open(a0, a1, a2) do
+    super(a0, a1, a2)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
+
+  def query(a0, a1, a2, a3, a4) do
+    super(a0, a1, a2, a3, a4)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
+
+  def transaction(a0, a1, a2, a3) do
+    super(a0, a1, a2, a3)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
+
+  def describe(a0, a1) do
+    super(a0, a1)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
+
   # ---- execution ---------------------------------------------------------
 
   defp execute(instance, db, context, mode, statements, kind, limits, repaired? \\ false, fresh? \\ false) do
