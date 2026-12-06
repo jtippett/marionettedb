@@ -137,6 +137,7 @@ defmodule VirtualDB.AdminTest do
             "DELETE FROM {{a}}.memories",
             "UPDATE {{a}}.memories SET content = 'x'",
             "DROP TABLE {{a}}.memories",
+            "WITH c AS (SELECT 1 AS id) DELETE FROM {{a}}.memories WHERE id IN (SELECT id FROM c)",
             "SELECT 1; DELETE FROM {{a}}.memories",
             "SET GLOBAL max_connections = 1"
           ] do

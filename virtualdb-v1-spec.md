@@ -324,6 +324,7 @@ Everything else unwanted is refused by the server itself, and was tested: other 
 
 - rejects any text containing `/*!` or `/*M!`, anywhere, even inside a string;
 - tokenizes with exact handling of string literals, quoted identifiers and comments, and fails closed on anything unterminated or ambiguous;
+- treats a statement starting with `WITH` according to the statement the clause belongs to, since MariaDB accepts `WITH … UPDATE` and `WITH … DELETE` (tested on 12.3.4; it rejects `WITH … INSERT`);
 - accepts only these leading forms: `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `TRUNCATE`, `CREATE`/`ALTER`/`DROP`/`RENAME` of a `TABLE` or `INDEX`, `DESCRIBE`, `EXPLAIN`, and `SHOW` for tables, columns, indexes, `CREATE TABLE` and warnings;
 - rejects a short list of bare words wherever they appear outside quotes: `DIRECTORY`, the user-lock functions, `SLEEP`, `BENCHMARK`, `OUTFILE`, `DUMPFILE`, `LOAD_FILE`.
 
@@ -518,14 +519,18 @@ These numbers are from nearly empty databases with one short run. Not yet measur
 ## 14. Open questions
 
 - Should raw `information_schema` queries be restricted, given that an unscoped one scans the whole host (§7.3)?
-- Is depending on MyXQL's undocumented low-level client acceptable, or should the needed calls be proposed upstream first (§8)?
-- The provisioning credential is root-equivalent (§7.2). Should the lifecycle worker run as a separate deployment from the query path so the gateway never holds it?
-- What retention window should deletion default to (currently 7 days), and should tenants or only operators be able to restore (currently only operators, through the admin API)?
+- What retention window should deletion default to (currently 7 days)?
 - An export interrupted by a crash of the calling process leaves the database suspended until an operator resumes it. Is that acceptable, or should the reconciler resume it?
 - Is server-wide status and variable visibility, blocked only by the filter, acceptable to the intended customers?
 - How should the per-node execution budget be set when the number of gateway nodes changes?
 - What are the backup recovery objectives, and how long may deleted data remain in backups?
 - Should admin content access require tenant consent, and who in the integrating application owns that policy?
+
+**Decided (2026-12-06):**
+
+- *The gateway holds the provisioning credential.* It is root-equivalent on the storage host (§7.2), and keeping it in the gateway process is the convenient default. A separate provisioning deployment can be offered later as a more secure alternative; it is not planned for v1.
+- *MyXQL's low-level client is acceptable as a dependency.* It stays behind one wrapper module with the MyXQL version pinned exactly (§8).
+- *Only operators delete and restore.* Agents and tenant contexts have no delete or restore call. The application does both through the admin API with the `operate` capability.
 
 ## 15. Changes from draft 1
 

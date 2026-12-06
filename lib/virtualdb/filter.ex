@@ -54,6 +54,12 @@ defmodule VirtualDB.Filter do
     with {:ok, tokens} <- lex(sql, []) do
       words = for {:word, w} <- Enum.drop_while(tokens, &(&1 == {:punct, ?(})), do: w
 
+      words =
+        case words do
+          ["WITH" | _] -> [tokens |> Enum.drop_while(&(&1 != {:word, "WITH"})) |> tl() |> with_verb()]
+          other -> other
+        end
+
       case words do
         [w | _] when w in ~w(INSERT REPLACE UPDATE) -> :data
         [w | _] when w in ~w(DELETE TRUNCATE DROP) -> :none
@@ -157,7 +163,12 @@ defmodule VirtualDB.Filter do
     end
   end
 
-  defp leading([{:word, w} | _]) when w in ~w(SELECT WITH), do: {:ok, :read}
+  defp leading([{:word, "SELECT"} | _]), do: {:ok, :read}
+
+  # MariaDB accepts a WITH clause in front of UPDATE and DELETE as well as SELECT.
+  defp leading([{:word, "WITH"} | rest]),
+    do: if(with_verb(rest) in ~w(UPDATE DELETE INSERT REPLACE), do: {:ok, :write}, else: {:ok, :read})
+
   defp leading([{:word, w} | _]) when w in ~w(INSERT UPDATE DELETE REPLACE), do: {:ok, :write}
   defp leading([{:word, w} | _]) when w in ~w(DESCRIBE DESC EXPLAIN), do: {:ok, :read}
   defp leading([{:word, "TRUNCATE"} | _]), do: {:ok, :ddl}
@@ -172,6 +183,21 @@ defmodule VirtualDB.Filter do
 
   defp leading([{:word, w} | _]), do: {:error, "#{w} statements are not supported"}
   defp leading(_), do: {:error, "statement does not start with a keyword"}
+
+  # The statement a WITH clause belongs to: the first verb outside all parentheses.
+  defp with_verb(tokens) do
+    tokens
+    |> Enum.reduce_while(0, fn
+      {:punct, ?(}, depth -> {:cont, depth + 1}
+      {:punct, ?)}, depth -> {:cont, depth - 1}
+      {:word, w}, depth when depth <= 0 and w in ~w(SELECT UPDATE DELETE INSERT REPLACE) -> {:halt, w}
+      _, depth -> {:cont, depth}
+    end)
+    |> case do
+      verb when is_binary(verb) -> verb
+      _ -> "SELECT"
+    end
+  end
 
   defp skip(tokens, words) do
     Enum.drop_while(tokens, fn
