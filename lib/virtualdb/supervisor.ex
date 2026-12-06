@@ -39,6 +39,8 @@ defmodule VirtualDB.Supervisor do
       admission: Module.concat(name, Admission),
       cache: Module.concat(name, Cache),
       tracker: Module.concat(name, Tracker),
+      audit: Keyword.get(opts, :audit, {VirtualDB.Audit.Telemetry, nil}),
+      export_destinations: Map.new(Keyword.get(opts, :export_destinations, %{})),
       registry_ttl_ms: Keyword.get(opts, :registry_ttl_ms, 5_000),
       touch_interval_ms: Keyword.get(opts, :touch_interval_ms, 60_000)
     }
@@ -61,7 +63,12 @@ defmodule VirtualDB.Supervisor do
       {VirtualDB.Admission, name: instance.admission, max: policy.max_concurrent_executions},
       {VirtualDB.Cache, name: instance.cache},
       {VirtualDB.AccessTracker,
-       instance: name, name: instance.tracker, interval_ms: instance.touch_interval_ms}
+       instance: name, name: instance.tracker, interval_ms: instance.touch_interval_ms},
+      {VirtualDB.Maintenance,
+       instance: name,
+       name: Module.concat(name, Maintenance),
+       interval_ms: Keyword.get(opts, :maintenance_interval_ms, 60_000),
+       reconcile_interval_ms: Keyword.get(opts, :reconcile_interval_ms, 600_000)}
     ]
 
     Supervisor.init(children, strategy: :one_for_one)

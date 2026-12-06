@@ -33,6 +33,9 @@ if Code.ensure_loaded?(Ecto.Schema) do
         field(:last_access_at, :utc_datetime_usec)
         field(:purge_after, :utc_datetime_usec)
         field(:last_error, :string)
+        field(:table_count, :integer)
+        field(:size_bytes, :integer)
+        field(:stats_at, :utc_datetime_usec)
       end
     end
 
@@ -55,6 +58,9 @@ if Code.ensure_loaded?(Ecto.Schema) do
           add(:last_access_at, :utc_datetime_usec)
           add(:purge_after, :utc_datetime_usec)
           add(:last_error, :text)
+          add(:table_count, :integer)
+          add(:size_bytes, :bigint)
+          add(:stats_at, :utc_datetime_usec)
         end
 
         create(
@@ -62,13 +68,13 @@ if Code.ensure_loaded?(Ecto.Schema) do
         )
 
         create(unique_index(:virtualdb_databases, [:physical_name]))
-        create(index(:virtualdb_databases, [:state]))
+        create(index(:virtualdb_databases, [:state, :purge_after]))
       end
 
       def down, do: drop(table(:virtualdb_databases))
     end
 
-    @fields ~w(id tenant_id external_key host_id physical_name credential_version generation created_at last_access_at purge_after last_error)a
+    @fields ~w(id tenant_id external_key host_id physical_name credential_version generation created_at last_access_at purge_after last_error table_count size_bytes stats_at)a
 
     @impl true
     def fetch(repo, tenant_id, key) do
@@ -99,7 +105,7 @@ if Code.ensure_loaded?(Ecto.Schema) do
     def update(repo, id, generation, changes) do
       set =
         changes
-        |> Map.take(@fields -- [:id, :generation])
+        |> Map.take(@fields -- [:id, :generation, :table_count, :size_bytes, :stats_at])
         |> Map.to_list()
         |> Kernel.++(state_changes(changes))
 
@@ -125,6 +131,57 @@ if Code.ensure_loaded?(Ecto.Schema) do
       Enum.each(entries, fn {id, at} ->
         Row |> where([r], r.id == ^id) |> repo.update_all(set: [last_access_at: at])
       end)
+    end
+
+    @impl true
+    def list(repo, opts) do
+      limit = Keyword.get(opts, :limit, 100)
+
+      query =
+        Enum.reduce(opts, from(r in Row, order_by: r.id, limit: ^limit), fn
+          {:state, states}, q ->
+            names = states |> List.wrap() |> Enum.map(&Atom.to_string/1)
+            where(q, [r], r.state in ^names)
+
+          {:tenant_id, v}, q when not is_nil(v) ->
+            where(q, [r], r.tenant_id == ^v)
+
+          {:host_id, v}, q when not is_nil(v) ->
+            where(q, [r], r.host_id == ^v)
+
+          {:physical_name, v}, q when not is_nil(v) ->
+            where(q, [r], r.physical_name == ^v)
+
+          {:purge_due, %DateTime{} = at}, q ->
+            where(q, [r], not is_nil(r.purge_after) and r.purge_after <= ^at)
+
+          {:after, cursor}, q when is_binary(cursor) ->
+            where(q, [r], r.id > ^cursor)
+
+          _, q ->
+            q
+        end)
+
+      page = query |> repo.all() |> Enum.map(&to_record/1)
+      {page, if(length(page) == limit, do: List.last(page).id)}
+    end
+
+    @impl true
+    def stats_candidates(repo, limit) do
+      Row
+      |> where([r], r.state in ["ready", "suspended"])
+      |> where([r], is_nil(r.stats_at) or r.last_access_at > r.stats_at)
+      |> order_by([r], desc: coalesce(r.last_access_at, r.created_at))
+      |> limit(^limit)
+      |> repo.all()
+      |> Enum.map(&to_record/1)
+    end
+
+    @impl true
+    def put_stats(repo, id, stats) do
+      set = stats |> Map.take([:table_count, :size_bytes, :stats_at]) |> Map.to_list()
+      Row |> where([r], r.id == ^id) |> repo.update_all(set: set)
+      :ok
     end
 
     defp wrap(nil), do: :error

@@ -13,7 +13,7 @@ defmodule VirtualDB.Adapter.MariaDB.Conn do
   alias MyXQL.Protocol.Flags
   alias VirtualDB.Result
 
-  @type error :: {:engine, code :: integer(), message :: String.t()} | {:network, term()}
+  @type error :: {:engine, code :: integer(), message :: String.t()} | {:network, term()} | :undecodable
   @type t :: %Client{}
 
   @first_batch 16
@@ -69,6 +69,14 @@ defmodule VirtualDB.Adapter.MariaDB.Conn do
   @spec run(t(), String.t(), [term()], %{max_rows: pos_integer(), max_result_bytes: pos_integer()}) ::
           {:ok, Result.t()} | {:error, error()}
   def run(client, sql, params, limits) do
+    do_run(client, sql, params, limits)
+  rescue
+    # MyXQL raises on values it has no Elixir form for: geometry without a codec, TIME beyond a day.
+    # The connection's protocol state is unknown afterwards; the caller must only close it.
+    _ -> {:error, :undecodable}
+  end
+
+  defp do_run(client, sql, params, limits) do
     case Client.com_stmt_prepare(client, sql) do
       {:ok, com_stmt_prepare_ok(statement_id: id, num_columns: columns, num_params: expected)} ->
         try do
@@ -93,6 +101,77 @@ defmodule VirtualDB.Adapter.MariaDB.Conn do
 
       {:error, reason} ->
         {:error, {:network, reason}}
+    end
+  end
+
+  @doc """
+  Runs one row-returning statement and passes the rows to `fun` in batches,
+  never holding more than one batch. `fun` returns `{:cont, acc}` or
+  `{:halt, reason}`. Trusted internal use only (export).
+  """
+  @spec stream(t(), String.t(), [term()], acc, ([[term()]], acc -> {:cont, acc} | {:halt, term()})) ::
+          {:ok, acc} | {:error, error() | {:halted, term()}}
+        when acc: term()
+  def stream(client, sql, params, acc, fun) do
+    case Client.com_stmt_prepare(client, sql) do
+      {:ok, com_stmt_prepare_ok(statement_id: id)} ->
+        try do
+          case Client.com_stmt_execute(client, id, params, :cursor_type_read_only) do
+            {:ok, resultset(column_defs: defs, rows: rows, status_flags: flags)} ->
+              if Flags.has_status_flag?(flags, :server_status_cursor_exists),
+                do: stream_fetch(client, id, defs, acc, fun, @first_batch),
+                else: stream_batch(rows, acc, fun)
+
+            {:ok, err_packet(code: code, message: message)} ->
+              {:error, {:engine, code, message}}
+
+            {:ok, ok_packet()} ->
+              {:ok, acc}
+
+            {:error, reason} ->
+              {:error, {:network, reason}}
+          end
+        after
+          Client.com_stmt_close(client, id)
+        end
+
+      {:ok, err_packet(code: code, message: message)} ->
+        {:error, {:engine, code, message}}
+
+      {:error, reason} ->
+        {:error, {:network, reason}}
+    end
+  end
+
+  @stream_batch_bytes 1_048_576
+
+  defp stream_fetch(client, id, defs, acc, fun, batch) do
+    case Client.com_stmt_fetch(client, id, defs, batch) do
+      {:ok, resultset(rows: rows, status_flags: flags)} ->
+        with {:ok, acc} <- stream_batch(rows, acc, fun) do
+          if Flags.has_status_flag?(flags, :server_status_last_row_sent) or rows == [] do
+            {:ok, acc}
+          else
+            average = max(div(:erlang.external_size(rows), length(rows)), 1)
+            next = div(@stream_batch_bytes, average) |> max(1) |> min(@max_batch)
+            stream_fetch(client, id, defs, acc, fun, next)
+          end
+        end
+
+      {:ok, err_packet(code: code, message: message)} ->
+        {:error, {:engine, code, message}}
+
+      {:error, reason} ->
+        {:error, {:network, reason}}
+    end
+  end
+
+  defp stream_batch([], acc, _fun), do: {:ok, acc}
+
+  defp stream_batch(rows, acc, fun) do
+    case fun.(rows, acc) do
+      {:cont, acc} -> {:ok, acc}
+      {:halt, reason} -> {:error, {:halted, reason}}
     end
   end
 

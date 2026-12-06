@@ -23,10 +23,12 @@ defmodule VirtualDB.Cache do
   def put(%Instance{} = instance, record) do
     expires = now() + instance.registry_ttl_ms
 
-    :ets.insert(instance.cache, [
-      {{:id, record.id}, record, expires},
-      {{:key, record.tenant_id, record.external_key}, record, expires}
-    ])
+    :ets.insert(instance.cache, {{:id, record.id}, record, expires})
+
+    # A deleted record no longer owns its key; a new database may take it.
+    if record.state == :deleted,
+      do: :ets.delete(instance.cache, {:key, record.tenant_id, record.external_key}),
+      else: :ets.insert(instance.cache, {{:key, record.tenant_id, record.external_key}, record, expires})
 
     record
   end

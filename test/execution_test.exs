@@ -227,4 +227,32 @@ defmodule VirtualDB.ExecutionTest do
                )
     end
   end
+
+  describe "values the driver cannot represent" do
+    test "are reported with a way round them, not as a crash" do
+      ctx = Context.new(VDB.Test, tenant_id: unique("tenant"))
+      {:ok, db} = VirtualDB.open(ctx, "geo", create: true)
+      {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE places (id INT PRIMARY KEY, at POINT, took TIME)")
+
+      {:ok, _} =
+        VirtualDB.query(db, ctx, "INSERT INTO places VALUES (1, ST_GeomFromText('POINT(1 2)'), '-100:00:00')")
+
+      assert {:error, %Error{category: :invalid_sql, message: message}} =
+               VirtualDB.query(db, ctx, "SELECT at FROM places")
+
+      assert message =~ "ST_AsText"
+      assert {:error, %Error{category: :invalid_sql}} = VirtualDB.query(db, ctx, "SELECT took FROM places")
+
+      assert {:ok, %{rows: [["POINT(1 2)", "-100:00:00"]]}} =
+               VirtualDB.query(db, ctx, "SELECT ST_AsText(at), CAST(took AS CHAR) FROM places")
+
+      assert {:error, %Error{category: :invalid_sql, message: "the transaction was rolled back" <> _}} =
+               VirtualDB.transaction(db, ctx, [
+                 {"INSERT INTO places (id) VALUES (2)", []},
+                 {"SELECT at FROM places", []}
+               ])
+
+      assert {:ok, %{rows: [[1]]}} = VirtualDB.query(db, ctx, "SELECT COUNT(*) FROM places")
+    end
+  end
 end

@@ -20,6 +20,10 @@ for _ in $(seq 1 120); do
       CREATE USER IF NOT EXISTS 'vdb_prov'@'%' IDENTIFIED BY 'prov-pw' REQUIRE SSL;
       GRANT CREATE USER, CONNECTION ADMIN ON *.* TO 'vdb_prov'@'%';
       GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX ON \`vdb%\`.* TO 'vdb_prov'@'%' WITH GRANT OPTION;
+      GRANT SELECT ON mysql.global_priv TO 'vdb_prov'@'%';
+      GRANT SELECT ON mysql.db TO 'vdb_prov'@'%';
+      CREATE USER IF NOT EXISTS 'vdb_reader'@'%' IDENTIFIED BY 'reader-pw' REQUIRE SSL;
+      GRANT SELECT ON \`vdb%\`.* TO 'vdb_reader'@'%';
       CREATE USER IF NOT EXISTS 'vdb_cancel'@'%' IDENTIFIED BY 'cancel-pw' REQUIRE SSL;
       GRANT CONNECTION ADMIN ON *.* TO 'vdb_cancel'@'%';"
     echo ready; exit 0

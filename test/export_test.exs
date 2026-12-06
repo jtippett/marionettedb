@@ -1,0 +1,194 @@
+defmodule VirtualDB.ExportTest do
+  use ExUnit.Case, async: false
+
+  import VirtualDB.TestSupport
+  alias VirtualDB.{Admin, Context, Error}
+
+  setup do
+    ctx = Context.new(VDB.Test, tenant_id: unique("tenant"))
+    admin = Admin.Context.new(VDB.Test, principal: "ops", capabilities: [:inventory, :operate])
+    {:ok, db} = VirtualDB.open(ctx, "thread", create: true)
+    %{ctx: ctx, admin: admin, db: db, name: record(VDB.Test, db).physical_name}
+  end
+
+  @types """
+  CREATE TABLE everything (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    tiny TINYINT, small SMALLINT UNSIGNED, big BIGINT UNSIGNED,
+    price DECIMAL(30,10), ratio DOUBLE, approx FLOAT,
+    flags BIT(13), yr YEAR,
+    d DATE, t TIME(3), dt DATETIME(6), ts TIMESTAMP(6) NULL,
+    title VARCHAR(200), body LONGTEXT, latin VARCHAR(50) CHARACTER SET latin1,
+    kind ENUM('a','b','it''s'), tags SET('x','y','z'),
+    doc JSON, uid UUID, ip INET6,
+    raw VARBINARY(64), blob_data MEDIUMBLOB,
+    place POINT, shape GEOMETRY,
+    doubled BIGINT AS (small * 2) STORED,
+    `odd ``name` VARCHAR(20),
+    KEY by_title (title)
+  )
+  """
+
+  test "an export loads into an empty database and reproduces every value", c do
+    {:ok, _} = VirtualDB.query(c.db, c.ctx, @types)
+
+    {:ok, _} =
+      VirtualDB.query(
+        c.db,
+        c.ctx,
+        "CREATE TABLE child (id INT PRIMARY KEY, parent BIGINT, FOREIGN KEY (parent) REFERENCES everything (id))"
+      )
+
+    {:ok, _} = VirtualDB.query(c.db, c.ctx, "CREATE TABLE empty_table (id INT)")
+
+    # Awkward values go in as root so the gateway's own limits are not what is being tested.
+    root_client!(c.name, ~S"""
+    INSERT INTO everything (tiny, small, big, price, ratio, approx, flags, yr, d, t, dt, ts, title, body, latin,
+                            kind, tags, doc, uid, ip, raw, blob_data, place, shape, `odd ``name`) VALUES
+      (-128, 65535, 18446744073709551615, -12345678901234567890.0123456789, 1.7976931348623157e308, 3.14159,
+       b'1010101010101', 2026, '0001-01-01', '-838:59:58.999', '9999-12-31 23:59:59.999999', '2026-01-02 03:04:05.000006',
+       'it''s "quoted" \\ back\\slash', CONCAT('line1\nline2\r\n\ttab ', CHAR(0), ' nul ', CHAR(26), ' ctrl-z — ünïcödé 🎉'),
+       CONVERT('café' USING latin1), 'it''s', 'x,z', '{"a": [1, 2, {"b": null}], "s": "q\\"uote"}',
+       '123e4567-e89b-12d3-a456-426614174000', '2001:db8::ff00:42:8329',
+       X'00FF27225C0A', REPEAT(X'DEADBEEF00', 60000),
+       ST_GeomFromText('POINT(-122.4 37.8)', 4326), ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0))'), 'odd'),
+      (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+       NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+      (0, 0, 0, 0.0000000001, -4.9e-324, -1.5e-10, b'0', 1901, '2026-12-06', '00:00:00.000', '1000-01-01 00:00:00',
+       '1970-01-01 00:00:01', '', '', '', 'a', '', '[]', '00000000-0000-0000-0000-000000000000', '::', X'', X'',
+       ST_GeomFromText('POINT(0 0)'), ST_GeomFromText('LINESTRING(0 0,1 1)'), '');
+    INSERT INTO everything (title, body) SELECT CONCAT('row ', seq), REPEAT(CONCAT('x', seq, ' '), 300) FROM seq_1_to_3000;
+    INSERT INTO child VALUES (1, 1), (2, 3);
+    """)
+
+    assert {:ok, %{location: path, tables: 3, rows: 3005}} = Admin.export(c.admin, c.db.id, :local)
+    assert Path.dirname(path) == export_dir() and Path.basename(path) =~ ~r/\A#{c.db.id}-\d{8}T\d{6}Z\.sql\z/
+    assert File.stat!(path).mode |> Bitwise.band(0o777) == 0o600
+    dump = File.read!(path)
+    refute dump =~ c.name, "the dump names no database, so it loads anywhere"
+    refute File.exists?(path <> ".partial")
+
+    # Load it as an operator would, with the stock client, into a database with another name.
+    target = "restore_" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+    root!("CREATE DATABASE #{target}")
+    on_exit(fn -> root!("DROP DATABASE IF EXISTS #{target}") end)
+
+    {out, 0} =
+      System.shell(
+        "docker exec -i virtualdb-test mariadb -h127.0.0.1 -uroot -ptest-root #{target} < '#{path}' 2>&1"
+      )
+
+    assert out == ""
+
+    for table <- ~w(everything child empty_table) do
+      assert root!("CHECKSUM TABLE `#{c.name}`.`#{table}`").rows |> hd() |> List.last() ==
+               root!("CHECKSUM TABLE `#{target}`.`#{table}`").rows |> hd() |> List.last(),
+             "contents of #{table} differ"
+    end
+
+    # A checksum could hide a rendering problem that happens to cancel out; compare bytes column by column too.
+    columns =
+      ~w(id tiny small big price ratio approx flags yr d t dt ts title body latin kind tags doc uid ip raw blob_data place shape doubled)
+
+    select = Enum.map_join(columns, ", ", &"HEX(`#{&1}`)") <> ", HEX(`odd ``name`)"
+    order = " ORDER BY id LIMIT 5"
+
+    assert root!("SELECT #{select} FROM `#{c.name}`.everything" <> order).rows ==
+             root!("SELECT #{select} FROM `#{target}`.everything" <> order).rows
+
+    structure = fn schema ->
+      root!(
+        "SELECT table_name, column_name, column_type, is_nullable, column_key, extra, collation_name " <>
+          "FROM information_schema.columns WHERE table_schema = '#{schema}' ORDER BY 1, ordinal_position"
+      ).rows
+    end
+
+    assert structure.(c.name) == structure.(target)
+
+    assert root!(
+             "SELECT auto_increment FROM information_schema.tables WHERE table_schema = '#{target}' AND table_name = 'everything'"
+           ).rows ==
+             root!(
+               "SELECT auto_increment FROM information_schema.tables WHERE table_schema = '#{c.name}' AND table_name = 'everything'"
+             ).rows
+
+    assert %{rows: [[1]]} =
+             root!(
+               "SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = '#{target}'"
+             )
+
+    # The database was only suspended for the duration.
+    assert {:ok, %{state: :ready, note: nil}} = Admin.get(c.admin, c.db.id)
+    assert {:ok, %{rows: [[3003]]}} = VirtualDB.query(c.db, c.ctx, "SELECT COUNT(*) FROM everything")
+  end
+
+  test "a suspended database stays suspended, and an empty one exports", c do
+    {:ok, _} = Admin.suspend(c.admin, c.db.id)
+    assert {:ok, %{tables: 0, rows: 0, location: path}} = Admin.export(c.admin, c.db.id, :local)
+    assert File.read!(path) =~ "VirtualDB export"
+    assert {:ok, %{state: :suspended}} = Admin.get(c.admin, c.db.id)
+  end
+
+  test "requests are refused while an export runs" do
+    # Observed through a destination that calls back into the test.
+    defmodule Probe do
+      @behaviour VirtualDB.Export
+      def open(pid, _), do: {:ok, pid}
+
+      def write(pid, _) do
+        send(pid, {:writing, self()})
+        receive do: (:go -> :ok), after: (5_000 -> {:error, :no_reply})
+      end
+
+      def commit(_), do: {:ok, "probe"}
+      def abort(pid), do: send(pid, :aborted) && :ok
+    end
+
+    {:ok, _} =
+      VirtualDB.start_link(
+        name: VDB.Probe,
+        registry: {VirtualDB.Registry.Ecto, VirtualDB.TestRepo},
+        host: host_opts(),
+        master_key: master_key(),
+        export_destinations: %{probe: {Probe, self()}, broken: {VirtualDB.Export.File, dir: "/dev/null/nope"}},
+        maintenance_interval_ms: nil,
+        check_host: false
+      )
+
+    ctx = Context.new(VDB.Probe, tenant_id: unique("tenant"))
+    admin = Admin.Context.new(VDB.Probe, principal: "ops", capabilities: [:inventory, :operate])
+    {:ok, db} = VirtualDB.open(ctx, "x", create: true)
+    {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE t (id INT)")
+
+    export = Task.async(fn -> Admin.export(admin, db.id, :probe) end)
+    assert_receive {:writing, writer}, 5_000
+    assert {:error, %Error{category: :forbidden}} = VirtualDB.query(db, ctx, "INSERT INTO t VALUES (1)")
+    send(writer, :go)
+
+    # Let the rest of the dump through.
+    Stream.repeatedly(fn ->
+      receive do
+        {:writing, w} -> send(w, :go)
+      after
+        200 -> :done
+      end
+    end)
+    |> Enum.find(&(&1 == :done))
+
+    assert {:ok, %{location: "probe"}} = Task.await(export, 10_000)
+    assert {:ok, _} = VirtualDB.query(db, ctx, "INSERT INTO t VALUES (1)")
+
+    # A destination that fails: the partial export is discarded and the database is resumed.
+    export = Task.async(fn -> Admin.export(admin, db.id, :probe) end)
+    assert_receive {:writing, writer}, 5_000
+    Process.exit(writer, :kill)
+    assert {:error, %Error{}} = Task.await(export, 10_000)
+    assert_receive :aborted
+    assert {:ok, %{state: :ready}} = Admin.get(admin, db.id)
+
+    assert {:error, %Error{category: :unavailable}} = Admin.export(admin, db.id, :broken)
+    assert {:ok, %{state: :ready}} = Admin.get(admin, db.id)
+    assert {:error, %Error{category: :not_found}} = Admin.export(admin, db.id, :unconfigured)
+    assert {:error, %Error{category: :not_found}} = Admin.export(admin, "missing", :probe)
+  end
+end

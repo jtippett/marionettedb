@@ -36,25 +36,15 @@ defmodule VirtualDB.Executor do
   end
 
   defp attempt(instance, record, mode, statements, kind, limits, busy_until) do
-    caller = self()
-    tag = make_ref()
     name = record.physical_name
     secret = Instance.secret(instance, record)
 
-    task =
-      Task.Supervisor.async_nolink(instance.tasks, fn ->
+    result =
+      with_deadline(instance, kind, limits, fn on_connected ->
         case Admission.acquire(instance.admission) do
           :ok ->
             try do
-              instance.adapter.execute(
-                instance.host,
-                name,
-                secret,
-                mode,
-                statements,
-                limits,
-                &send(caller, {tag, &1})
-              )
+              instance.adapter.execute(instance.host, name, secret, mode, statements, limits, on_connected)
             after
               Admission.release(instance.admission)
             end
@@ -63,15 +53,6 @@ defmodule VirtualDB.Executor do
             :full
         end
       end)
-
-    result =
-      case Task.yield(task, limits.timeout_ms) do
-        {:ok, result} -> result
-        {:exit, _reason} -> :crashed
-        nil -> on_deadline(instance, task, tag, kind, limits)
-      end
-
-    flush(tag)
 
     case result do
       :busy_retry ->
@@ -98,6 +79,52 @@ defmodule VirtualDB.Executor do
       :crashed ->
         {:error, Error.new(:internal_error, "the request failed unexpectedly")}
     end
+  end
+
+  @doc """
+  Runs trusted work on a service-account connection under the same deadline and
+  cancellation as tenant statements. `fun` receives the callback that reports
+  the server connection id. Used for admin reads and export.
+  """
+  @spec run_service(Instance.t(), map(), ((non_neg_integer() -> any()) -> term())) ::
+          {:ok, term()} | {:error, Error.t()}
+  def run_service(%Instance{} = instance, limits, fun) do
+    case with_deadline(instance, :read, limits, fun) do
+      {:ok, value} ->
+        {:ok, value}
+
+      {:error, %{error: {:destination, _}}} ->
+        {:error, Error.new(:unavailable, "the export destination failed")}
+
+      {:error, %{error: {:unrenderable, table, _}}} ->
+        {:error, Error.new(:internal_error, "table #{table} holds a value the exporter cannot write exactly")}
+
+      {:error, %{} = failure} ->
+        {:error, classify(failure, :batch, :read, nil)}
+
+      {:deadline, error} ->
+        {:error, error}
+
+      _ ->
+        {:error, Error.new(:internal_error, "the request failed unexpectedly")}
+    end
+  end
+
+  # Runs `fun` in a supervised task that owns the connection, and enforces the deadline.
+  defp with_deadline(instance, kind, limits, fun) do
+    caller = self()
+    tag = make_ref()
+    task = Task.Supervisor.async_nolink(instance.tasks, fn -> fun.(&send(caller, {tag, &1})) end)
+
+    result =
+      case Task.yield(task, limits.timeout_ms) do
+        {:ok, result} -> result
+        {:exit, _reason} -> :crashed
+        nil -> on_deadline(instance, task, tag, kind, limits)
+      end
+
+    flush(tag)
+    result
   end
 
   defp retry(instance, record, mode, statements, kind, limits, busy_until) do
@@ -168,6 +195,15 @@ defmodule VirtualDB.Executor do
   defp classify(%{phase: :connect, error: {:engine, code, _}}, _mode, _kind, _name),
     do: Error.new(:unavailable, "the storage host refused the connection", code)
 
+  defp classify(%{error: :undecodable}, mode, _kind, _name) do
+    Error.new(
+      :invalid_sql,
+      if(mode == :transaction, do: "the transaction was rolled back: ", else: "") <>
+        "the result holds a value that cannot be returned as it is (a geometry, or a TIME outside one day); " <>
+        "convert it in the query, for example ST_AsText(col) or CAST(col AS CHAR)"
+    )
+  end
+
   # The session was killed or the connection dropped while a statement was in flight.
   defp classify(%{phase: phase, error: error}, mode, kind, _name)
        when elem(error, 0) == :network or (elem(error, 0) == :engine and elem(error, 1) in @killed_codes) do
@@ -221,6 +257,8 @@ defmodule VirtualDB.Executor do
 
   @doc false
   # Engine messages name the physical database and account. Agents see neither.
+  def sanitize(message, nil), do: message
+
   def sanitize(message, name) do
     message
     |> String.replace(~r/'#{name}'@'[^']*'/, "the current account")

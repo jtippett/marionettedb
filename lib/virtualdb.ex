@@ -29,7 +29,8 @@ defmodule VirtualDB do
     Handle,
     Instance,
     Provisioner,
-    Result
+    Result,
+    Schema
   }
 
   alias VirtualDB.Registry.Record
@@ -65,13 +66,18 @@ defmodule VirtualDB do
     instance = Instance.fetch!(context.instance)
 
     with :ok <- check_key(context, key) do
+      create? = Keyword.get(opts, :create, false)
+
       case Cache.by_key(instance, context.tenant_id, key) do
+        {:ok, %Record{state: state}} when state in [:pending_deletion, :purging] and create? ->
+          {:error, Error.new(:conflict, "a database with this key was deleted and has not been purged yet")}
+
         {:ok, record} ->
           with :ok <- usable(record), do: {:ok, handle(record)}
 
         :error ->
           cond do
-            not Keyword.get(opts, :create, false) ->
+            not create? ->
               {:error, Error.new(:not_found, "no such database")}
 
             not context.can_create ->
@@ -144,60 +150,12 @@ defmodule VirtualDB do
     instance = Instance.fetch!(context.instance)
     policy = instance.policy
 
-    # Built here, not by the caller, so these bypass the filter. Both are scoped to
-    # the tenant's own database; an unscoped information_schema query scans every database.
-    statements = [
-      {"SELECT table_name, column_name, column_type, is_nullable, column_default, column_key, extra " <>
-         "FROM information_schema.columns WHERE table_schema = DATABASE() ORDER BY table_name, ordinal_position",
-       []},
-      {"SELECT table_name, index_name, non_unique, column_name FROM information_schema.statistics " <>
-         "WHERE table_schema = DATABASE() ORDER BY table_name, index_name, seq_in_index", []},
-      {"SELECT VERSION()", []}
-    ]
+    # Built here, not by the caller, so these bypass the filter.
+    limits = Schema.limits(limits(policy, [], policy.query_timeout_ms))
 
-    limits = %{
-      limits(policy, [], policy.query_timeout_ms)
-      | max_rows: 50_000,
-        max_result_bytes: 16 * 1_048_576
-    }
-
-    with {:ok, [columns, indexes, version]} <-
-           execute(instance, db, context, :batch, statements, :read, limits) do
-      index_map =
-        indexes.rows
-        |> Enum.group_by(fn [table, _, _, _] -> table end)
-        |> Map.new(fn {table, rows} ->
-          {table,
-           rows
-           |> Enum.chunk_by(fn [_, name, _, _] -> name end)
-           |> Enum.map(fn [[_, name, non_unique, _] | _] = group ->
-             %{name: name, unique: non_unique == 0, columns: Enum.map(group, &List.last/1)}
-           end)}
-        end)
-
-      tables =
-        columns.rows
-        |> Enum.chunk_by(&hd/1)
-        |> Enum.map(fn [[table | _] | _] = rows ->
-          %{
-            name: table,
-            columns:
-              Enum.map(rows, fn [_, name, type, nullable, default, key, extra] ->
-                %{
-                  name: name,
-                  type: type,
-                  nullable: nullable == "YES",
-                  default: default,
-                  key: key,
-                  extra: extra
-                }
-              end),
-            indexes: Map.get(index_map, table, [])
-          }
-        end)
-
-      [[version]] = version.rows
-      {:ok, %{dialect: "MariaDB", version: version, tables: tables}}
+    with {:ok, results} <-
+           execute(instance, db, context, :batch, Schema.statements("DATABASE()"), :read, limits) do
+      {:ok, Schema.build(results)}
     end
   end
 
@@ -229,8 +187,13 @@ defmodule VirtualDB do
     end
   end
 
-  defp record(instance, %Handle{id: id}, context, fresh?) do
+  defp record(instance, %Handle{id: id} = handle, context, fresh?) do
     case Cache.by_id(instance, id, fresh: fresh?) do
+      {:ok, %Record{state: state}} when state != :ready and not fresh? ->
+        # Before refusing, make sure the refusal is not a stale cache entry: a
+        # database resumed on another node should work here straight away.
+        record(instance, handle, context, true)
+
       {:ok, %Record{} = record} ->
         # The record, not the handle, is the authority on ownership.
         cond do

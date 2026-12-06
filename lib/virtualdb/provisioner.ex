@@ -37,20 +37,27 @@ defmodule VirtualDB.Provisioner do
   end
 
   @doc """
-  Restores the physical database and account of a ready record. Used when a
-  tenant has dropped its own database or changed its own password.
+  Restores the physical database and account of a record to what was
+  provisioned. Used when a tenant has dropped its own database or changed its
+  own password, and by the reconciler. Re-creating the account unlocks it, so a
+  record that should be locked is locked again afterwards.
   """
   @spec repair(Instance.t(), Record.t()) :: :ok | {:error, Error.t()}
-  def repair(%Instance{} = instance, %Record{state: :ready} = record) do
-    case provision(instance, record) do
-      :ok ->
-        :telemetry.execute([:virtualdb, :repair], %{count: 1}, %{instance: instance.name})
-        :ok
-
-      {:error, _} ->
-        {:error, Error.new(:unavailable, "the database could not be repaired")}
+  def repair(%Instance{} = instance, %Record{state: state} = record)
+      when state in [:ready, :suspended, :pending_deletion] do
+    with :ok <- provision(instance, record),
+         :ok <- if(state == :ready, do: :ok, else: instance.adapter.lock(instance.host, record.physical_name)) do
+      :telemetry.execute([:virtualdb, :repair], %{count: 1}, %{instance: instance.name})
+      :ok
+    else
+      {:error, _} -> {:error, Error.new(:unavailable, "the database could not be repaired")}
     end
   end
+
+  @doc "Finishes a record left in `provisioning` by a worker that died."
+  @spec resume_stalled(Instance.t(), Record.t()) :: {:ok, Record.t()} | {:error, Error.t()}
+  def resume_stalled(%Instance{} = instance, %Record{state: :provisioning} = record),
+    do: take_over(instance, record, System.monotonic_time(:millisecond) + @wait_ms)
 
   defp build(instance, record) do
     started = System.monotonic_time()

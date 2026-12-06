@@ -46,8 +46,42 @@ defmodule VirtualDB.RegistryTest do
       assert :ok = mod.touch(reg, [{rec.id, at}, {"missing", at}])
       assert {:ok, %{last_access_at: %DateTime{}}} = mod.fetch_by_id(reg, rec.id)
 
+      # Listing: filters, ordering by id and cursors.
+      {all, nil} = mod.list(reg, tenant_id: tenant)
+      assert Enum.map(all, & &1.id) == Enum.sort(Enum.map(all, & &1.id)) and length(all) == 2
+      {[first], cursor} = mod.list(reg, tenant_id: tenant, limit: 1)
+      assert cursor == first.id
+      {[second], _} = mod.list(reg, tenant_id: tenant, limit: 1, after: cursor)
+      assert second.id != first.id
+      assert {[%{id: id}], nil} = mod.list(reg, tenant_id: tenant, state: :ready)
+      assert id == rec.id
+      assert {[%{id: ^id}], nil} = mod.list(reg, physical_name: rec.physical_name)
+      assert {[], nil} = mod.list(reg, tenant_id: tenant, state: [:suspended, :purging])
+
+      past = DateTime.add(DateTime.utc_now(), -60, :second)
+      future = DateTime.add(DateTime.utc_now(), 3600, :second)
+      assert {:ok, pending} = mod.update(reg, rec.id, 2, %{state: :pending_deletion, purge_after: future})
+
+      assert {[], nil} =
+               mod.list(reg, tenant_id: tenant, state: :pending_deletion, purge_due: DateTime.utc_now())
+
+      assert {:ok, _} = mod.update(reg, rec.id, pending.generation, %{purge_after: past, state: :ready})
+
+      assert {[%{id: ^id}], nil} =
+               mod.list(reg, tenant_id: tenant, purge_due: DateTime.utc_now())
+
+      # Size measurements do not disturb the generation, and measured records stop being candidates
+      # until they are used again.
+      assert rec.id in Enum.map(mod.stats_candidates(reg, 100_000), & &1.id)
+      measured = DateTime.utc_now()
+      assert :ok = mod.put_stats(reg, rec.id, %{table_count: 3, size_bytes: 49_152, stats_at: measured})
+      assert {:ok, %{table_count: 3, size_bytes: 49_152, generation: 4}} = mod.fetch_by_id(reg, rec.id)
+      refute rec.id in Enum.map(mod.stats_candidates(reg, 100_000), & &1.id)
+      assert :ok = mod.touch(reg, [{rec.id, DateTime.add(measured, 5, :second)}])
+      assert rec.id in Enum.map(mod.stats_candidates(reg, 100_000), & &1.id)
+
       # A deleted record frees its key for a new database with a new identity.
-      assert {:ok, %{state: :deleted}} = mod.update(reg, rec.id, 2, %{state: :deleted})
+      assert {:ok, %{state: :deleted}} = mod.update(reg, rec.id, 4, %{state: :deleted})
       assert mod.fetch(reg, tenant, "a") == :error
       assert mod.count_live(reg, tenant) == 1
       assert {:ok, again} = mod.insert(reg, new(tenant, "a"))

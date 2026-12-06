@@ -14,6 +14,8 @@ defmodule VirtualDB.Instance do
     :cache,
     :tracker,
     adapter: VirtualDB.Adapter.MariaDB,
+    audit: {VirtualDB.Audit.Telemetry, nil},
+    export_destinations: %{},
     registry_ttl_ms: 5_000,
     touch_interval_ms: 60_000
   ]

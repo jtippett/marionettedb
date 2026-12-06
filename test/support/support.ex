@@ -11,7 +11,8 @@ defmodule VirtualDB.TestSupport do
       ssl: [verify: :verify_none],
       account_host: "%",
       provisioner: [username: "vdb_prov", password: "prov-pw"],
-      canceller: [username: "vdb_cancel", password: "cancel-pw"]
+      canceller: [username: "vdb_cancel", password: "cancel-pw"],
+      reader: [username: "vdb_reader", password: "reader-pw"]
     ]
   end
 
@@ -54,6 +55,22 @@ defmodule VirtualDB.TestSupport do
       Conn.close(conn)
     end
   end
+
+  @doc "Runs a block of SQL statements as root through the server's own client, as an operator would."
+  def root_client!(database, sql) do
+    {out, status} =
+      System.cmd(
+        "docker",
+        ~w(exec -i virtualdb-test mariadb -h127.0.0.1 -uroot -ptest-root --batch --raw) ++
+          [database, "-e", sql],
+        stderr_to_stdout: true
+      )
+
+    status == 0 or raise "mariadb client failed: #{out}"
+    out
+  end
+
+  def export_dir, do: Path.join(System.tmp_dir!(), "virtualdb-test-exports")
 
   def unique(prefix \\ "k"),
     do: "#{prefix}-#{System.unique_integer([:positive])}-#{:rand.uniform(1_000_000_000)}"

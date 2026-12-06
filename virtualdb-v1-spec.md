@@ -1,11 +1,11 @@
 # VirtualDB — v1 Technical Specification
 
-**Status:** Draft 3, updated with engine spike results (2026-12-06)
+**Status:** Draft 3, updated with engine spike results; phases 2 and 3 of §13 are implemented (2026-12-06)
 **Date:** 2026-12-06
 **Target:** Elixir/OTP library, with MariaDB as the storage engine
 **Working name:** `virtualdb` / `VirtualDB` (package name availability not verified)
 
-The library has not been built. The engine spike (§13, step 1) has been run against MariaDB 12.3.4 and MyXQL 0.9.0; statements about engine and driver behaviour in this document were tested there unless marked **(untested)**. Raw output and the harness are in `spike/`, summarised in `spike/RESULTS.md`.
+Phases 2 and 3 of the implementation sequence (§13) are built and tested against a real MariaDB; phase 4 is not. The engine spike (§13, step 1) has been run against MariaDB 12.3.4 and MyXQL 0.9.0; statements about engine and driver behaviour in this document were tested there unless marked **(untested)**. Raw output and the harness are in `spike/`, summarised in `spike/RESULTS.md`.
 
 ## 1. Summary
 
@@ -282,7 +282,7 @@ The registry stores only `credential_version`. Rotating one account means increm
 
 | Account | Privileges |
 |---|---|
-| Provisioning | `CREATE USER` and `CONNECTION ADMIN` globally; the tenant privilege set on `` `vdb%`.* `` with grant option |
+| Provisioning | `CREATE USER` and `CONNECTION ADMIN` globally; the tenant privilege set on `` `vdb%`.* `` with grant option; `SELECT` on `mysql.global_priv` and `mysql.db`, which the reconciler needs to compare accounts, lock state and grants |
 | Cancellation | `CONNECTION ADMIN` only |
 | Admin reader | `SELECT` on the pattern `` `vdb%`.* `` |
 
@@ -502,7 +502,15 @@ These numbers are from nearly empty databases with one short run. Not yet measur
    - *Result bounding:* server cursor.
    - *Export:* the spike produced no evidence either way. It stays in v1 as specified in §9.
 2. **Safe execution core. Done.** Registry (Ecto and in-memory), authorization context, provisioning with repair, and a `query`/`transaction`/`describe` path with the statement filter, deadlines, cancellation, bounded results and unknown-outcome handling. The isolation suite and the filter fuzz run in the test suite against a real MariaDB. Three open questions from §14 were given working answers so the build could proceed, and remain open for review: the adapter uses `MyXQL.Client` behind one wrapper module with the version pinned; the provisioning credential is configured per host and used only by provisioning and repair, in the same process as the gateway; raw `information_schema` queries are allowed and bounded by the deadline.
-3. **Lifecycle and administration.** Suspend, delete with retention, restore, reconciler, inventory, inspection, read-only admin SQL, audit, export.
+3. **Lifecycle and administration. Done.** Suspend, resume, delete with retention, restore, purge, the reconciler, inventory, inspection, read-only admin SQL, audit and export, with a background worker for purging, size measurement and reconciliation. Choices made while building it, open for review:
+   - *Export* is a streaming exporter inside the library, not a dump tool: no binary to install or pin, no shell, no credentials on a command line. A test loads an export with the stock client and compares every table by checksum. Limits: it reads through a server cursor, so a table larger than the server-wide temporary-space limit cannot be exported; and loading a value larger than half `max_allowed_packet` needs that limit raised.
+   - *Soft quotas report by default* and suspend only when the policy says so. Suspending, as §7.4 first proposed, leaves a tenant unable to delete data to get back under its limit.
+   - *Delete confirmation* is the database's external key, not a generated token.
+   - *Admin SQL* names databases with `{{placeholder}}` markers mapped to IDs, replaced by physical names before the statement runs.
+   - *Audit* writes an entry before the action and another after it, and refuses the action if the first cannot be written. The default sink only emits telemetry; a durable Ecto sink is provided.
+   - *The provisioning account* also needs `SELECT` on `mysql.global_priv` and `mysql.db` (§7.2).
+   - *Resume* takes effect on other nodes at once: a node re-reads the registry before refusing a request for a database its cache says is not ready.
+   - *Found on the way:* MyXQL raises on geometry values and on `TIME` values beyond one day. A query returning one now fails with `:invalid_sql` and a message saying how to convert it, instead of an internal error.
 4. **Hardening and release.** Fault injection, adversarial and fuzz testing, full capacity benchmark, runbooks, independent review, documentation, example application, Hex packaging.
 
 **After v1:** multiple hosts and placement, idle connection caching, import and cloning, asynchronous export, a PostgreSQL adapter.
@@ -512,7 +520,9 @@ These numbers are from nearly empty databases with one short run. Not yet measur
 - Should raw `information_schema` queries be restricted, given that an unscoped one scans the whole host (§7.3)?
 - Is depending on MyXQL's undocumented low-level client acceptable, or should the needed calls be proposed upstream first (§8)?
 - The provisioning credential is root-equivalent (§7.2). Should the lifecycle worker run as a separate deployment from the query path so the gateway never holds it?
-- What retention window should deletion default to, and should tenants or only operators be able to restore?
+- What retention window should deletion default to (currently 7 days), and should tenants or only operators be able to restore (currently only operators, through the admin API)?
+- Should a database over its soft quota be suspended, or only reported (currently reported)?
+- An export interrupted by a crash of the calling process leaves the database suspended until an operator resumes it. Is that acceptable, or should the reconciler resume it?
 - Is server-wide status and variable visibility, blocked only by the filter, acceptable to the intended customers?
 - How should the per-node execution budget be set when the number of gateway nodes changes?
 - What are the backup recovery objectives, and how long may deleted data remain in backups?

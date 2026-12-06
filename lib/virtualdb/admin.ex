@@ -1,0 +1,303 @@
+defmodule VirtualDB.Admin do
+  @moduledoc """
+  Central administration: the inventory of every database, inspection,
+  read-only SQL across tenant databases, and lifecycle controls.
+
+      admin = VirtualDB.Admin.Context.new(MyApp.VDB, principal: "alice@example.com",
+                capabilities: [:inventory, :read_content, :operate])
+
+      {:ok, %{databases: page, next: cursor}} = VirtualDB.Admin.list(admin, state: :ready)
+      {:ok, result} =
+        VirtualDB.Admin.query(admin, "SELECT COUNT(*) FROM {{a}}.memories", [], databases: %{"a" => id})
+
+  Databases are always named by their VirtualDB id. Every use of
+  `:read_content` and `:operate` is written to the audit log first, and is
+  refused if that fails.
+  """
+
+  alias VirtualDB.Admin.Context
+  alias VirtualDB.{Audit, Error, Executor, Export, Filter, Instance, Lifecycle, Reconciler, Schema, Stats}
+  alias VirtualDB.Registry.Record
+
+  @type result(value) :: {:ok, value} | {:error, Error.t()}
+
+  # ---- inventory ---------------------------------------------------------
+
+  @doc """
+  One page of the inventory. It reads only the registry, so it works when the
+  storage host is down. Sizes are timestamped estimates from background
+  measurement.
+
+  Options: `:state` (a state or list; deleted databases are left out unless
+  asked for), `:tenant_id`, `:limit` (default 100, at most 1,000) and `:after`
+  (the `next` cursor of an earlier page).
+  """
+  @spec list(Context.t(), keyword()) :: result(%{databases: [map()], next: String.t() | nil})
+  def list(%Context{} = context, opts \\ []) do
+    with {:ok, instance} <- authorize(context, :inventory) do
+      filters = [
+        state: Keyword.get(opts, :state, [:provisioning, :ready, :suspended, :pending_deletion, :purging]),
+        tenant_id: Keyword.get(opts, :tenant_id),
+        host_id: instance.host.id,
+        limit: opts |> Keyword.get(:limit, 100) |> max(1) |> min(1_000),
+        after: Keyword.get(opts, :after)
+      ]
+
+      {records, next} = Instance.registry(instance, :list, [filters])
+      {:ok, %{databases: Enum.map(records, &info(&1, instance, context)), next: next}}
+    end
+  end
+
+  @doc "The inventory entry of one database."
+  @spec get(Context.t(), String.t()) :: result(map())
+  def get(%Context{} = context, id) do
+    with {:ok, instance} <- authorize(context, :inventory),
+         {:ok, record} <- Lifecycle.fetch(instance, id) do
+      {:ok, info(record, instance, context)}
+    end
+  end
+
+  @doc "Measures a database's table count and approximate size now, and stores the result."
+  @spec stats(Context.t(), String.t()) :: result(map())
+  def stats(%Context{} = context, id) do
+    with {:ok, instance} <- authorize(context, :inventory),
+         {:ok, record} <- live(instance, id) do
+      case Stats.measure(instance, [record]) do
+        {:ok, [stats]} -> {:ok, stats}
+        {:error, _} -> {:error, Error.new(:unavailable, "the storage host could not be reached")}
+      end
+    end
+  end
+
+  # ---- content -----------------------------------------------------------
+
+  @doc "Tables, columns and indexes of one database. Works while the database is suspended."
+  @spec describe(Context.t(), String.t()) :: result(map())
+  def describe(%Context{} = context, id) do
+    with {:ok, instance} <- authorize(context, :read_content),
+         :ok <- reader(instance),
+         {:ok, record} <- live(instance, id) do
+      Audit.run(instance, context.principal, :describe, [id], nil, fn ->
+        limits = Schema.limits(admin_limits(instance.policy, []))
+
+        with {:ok, results} <- read(instance, nil, Schema.statements("'#{record.physical_name}'"), limits) do
+          {:ok, Schema.build(results)}
+        end
+      end)
+    end
+  end
+
+  @doc """
+  Runs one read-only statement as the reader account, which can read every
+  tenant database and nothing else.
+
+  Name databases by id through `:databases`, a map of placeholder to id; each
+  `{{placeholder}}` in the SQL is replaced by that database's quoted physical
+  name, so a query can join across tenants. `:database` sets the default
+  database for unqualified table names. `:timeout` and `:max_rows` may tighten
+  the admin limits.
+
+  The server enforces read-only: the reader account holds only `SELECT`.
+  """
+  @spec query(Context.t(), String.t(), [term()], keyword()) :: result(VirtualDB.Result.t())
+  def query(%Context{} = context, sql, params \\ [], opts \\ []) when is_binary(sql) and is_list(params) do
+    with {:ok, instance} <- authorize(context, :read_content),
+         :ok <- reader(instance),
+         {:ok, default} <- default_database(instance, Keyword.get(opts, :database)),
+         {:ok, names} <- resolve(instance, Keyword.get(opts, :databases, %{})),
+         {:ok, sql} <- substitute(sql, names),
+         :ok <- read_only(sql) do
+      ids =
+        Enum.uniq(
+          List.wrap(Keyword.get(opts, :database)) ++ Map.values(Map.new(Keyword.get(opts, :databases, %{})))
+        )
+
+      fingerprint = :crypto.hash(:sha256, sql) |> Base.encode16(case: :lower) |> binary_part(0, 16)
+
+      Audit.run(instance, context.principal, :query, ids, "sql:" <> fingerprint, fn ->
+        with {:ok, [result]} <- read(instance, default, [{sql, params}], admin_limits(instance.policy, opts)) do
+          {:ok, result}
+        end
+      end)
+    end
+  end
+
+  # ---- lifecycle ---------------------------------------------------------
+
+  @doc "Stops all use of a database at once on every node: new requests are refused and open sessions are ended."
+  @spec suspend(Context.t(), String.t()) :: result(map())
+  def suspend(%Context{} = context, id),
+    do: operate(context, :suspend, id, &Lifecycle.suspend(&1, id, "suspended by #{context.principal}"))
+
+  @spec resume(Context.t(), String.t()) :: result(map())
+  def resume(%Context{} = context, id), do: operate(context, :resume, id, &Lifecycle.resume(&1, id))
+
+  @doc """
+  Deletes a database. `confirmation:` must be the database's external key,
+  which guards against deleting the wrong id.
+
+  The data is kept for the retention period (`deletion_retention_ms` in the
+  policy, 7 days by default, or `retention_ms:` here) and can be brought back
+  with `restore/2`. After that it is dropped from the storage host. It remains
+  in host backups until those expire.
+  """
+  @spec delete(Context.t(), String.t(), keyword()) :: result(map())
+  def delete(%Context{} = context, id, opts) do
+    operate(context, :delete, id, fn instance ->
+      retention = Keyword.get(opts, :retention_ms, instance.policy.deletion_retention_ms)
+
+      with {:ok, record} <- Lifecycle.fetch(instance, id),
+           :ok <- confirm(record, Keyword.get(opts, :confirmation)) do
+        Lifecycle.delete(instance, id, retention)
+      end
+    end)
+  end
+
+  @doc "Undoes a delete within the retention period. The database comes back suspended; `resume/2` reopens it."
+  @spec restore(Context.t(), String.t()) :: result(map())
+  def restore(%Context{} = context, id), do: operate(context, :restore, id, &Lifecycle.restore(&1, id))
+
+  @doc """
+  Writes a logical dump of the database to a configured destination and returns
+  `%{location:, tables:, rows:}`. The database is suspended while the export
+  runs. See `VirtualDB.Export`.
+  """
+  @spec export(Context.t(), String.t(), term()) :: result(map())
+  def export(%Context{} = context, id, destination) do
+    with {:ok, instance} <- authorize(context, :operate) do
+      Audit.run(instance, context.principal, :export, [id], "destination:#{inspect(destination)}", fn ->
+        Export.run(instance, id, destination)
+      end)
+    end
+  end
+
+  @doc "Runs the reconciler now and returns its findings. See `VirtualDB.Reconciler`."
+  @spec reconcile(Context.t()) :: result([map()])
+  def reconcile(%Context{} = context) do
+    with {:ok, instance} <- authorize(context, :operate) do
+      Audit.run(instance, context.principal, :reconcile, [], nil, fn -> Reconciler.run(instance) end)
+    end
+  end
+
+  # ---- helpers -----------------------------------------------------------
+
+  defp operate(context, action, id, fun) do
+    with {:ok, instance} <- authorize(context, :operate) do
+      Audit.run(instance, context.principal, action, [id], nil, fn ->
+        with {:ok, %Record{} = record} <- fun.(instance), do: {:ok, info(record, instance, context)}
+      end)
+    end
+  end
+
+  defp authorize(%Context{} = context, capability) do
+    if Context.can?(context, capability),
+      do: {:ok, Instance.fetch!(context.instance)},
+      else: {:error, Error.new(:forbidden, "this administrator lacks the #{capability} capability")}
+  end
+
+  defp reader(%Instance{host: %{reader: nil}}),
+    do: {:error, Error.new(:unavailable, "no reader account is configured for the storage host")}
+
+  defp reader(_), do: :ok
+
+  # A database whose data still exists on the host.
+  defp live(instance, id) do
+    case Lifecycle.fetch(instance, id) do
+      {:ok, %Record{state: state} = record} when state in [:ready, :suspended, :pending_deletion] ->
+        {:ok, record}
+
+      {:ok, %Record{state: :provisioning}} ->
+        {:error, Error.new(:unavailable, "the database is still being created")}
+
+      _ ->
+        {:error, Error.new(:not_found, "no such database")}
+    end
+  end
+
+  defp default_database(_instance, nil), do: {:ok, nil}
+
+  defp default_database(instance, id) do
+    with {:ok, record} <- live(instance, id), do: {:ok, record.physical_name}
+  end
+
+  defp resolve(instance, databases) do
+    Enum.reduce_while(databases, {:ok, %{}}, fn {placeholder, id}, {:ok, acc} ->
+      case live(instance, id) do
+        {:ok, record} -> {:cont, {:ok, Map.put(acc, to_string(placeholder), record.physical_name)}}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp substitute(sql, names) do
+    missing =
+      ~r/\{\{([^{}]*)\}\}/
+      |> Regex.scan(sql, capture: :all_but_first)
+      |> List.flatten()
+      |> Enum.reject(&Map.has_key?(names, &1))
+
+    case missing do
+      [] ->
+        {:ok, Regex.replace(~r/\{\{([^{}]*)\}\}/, sql, fn _, key -> "`#{Map.fetch!(names, key)}`" end)}
+
+      [first | _] ->
+        {:error, Error.new(:invalid_sql, "no database was given for the placeholder {{#{first}}}")}
+    end
+  end
+
+  defp read_only(sql) do
+    case Filter.classify(sql) do
+      {:ok, :read} -> :ok
+      {:ok, _} -> {:error, Error.new(:unsupported_sql, "administrative SQL is read-only")}
+      {:error, reason} -> {:error, Error.new(:unsupported_sql, reason)}
+    end
+  end
+
+  defp read(instance, database, statements, limits) do
+    Executor.run_service(instance, limits, fn on_connected ->
+      instance.adapter.service_execute(instance.host, :reader, database, statements, limits, on_connected)
+    end)
+  end
+
+  defp admin_limits(policy, opts) do
+    %{
+      timeout_ms: tighten(opts[:timeout], policy.admin_query_timeout_ms),
+      max_rows: tighten(opts[:max_rows], policy.admin_max_rows),
+      max_result_bytes: policy.admin_max_result_bytes,
+      cancel_grace_ms: policy.cancel_grace_ms
+    }
+  end
+
+  defp tighten(requested, limit) when is_integer(requested) and requested > 0, do: min(requested, limit)
+  defp tighten(_, limit), do: limit
+
+  defp confirm(%Record{external_key: key}, key), do: :ok
+
+  defp confirm(_, _),
+    do:
+      {:error,
+       Error.new(:forbidden, "the confirmation does not match the database's key; nothing was deleted")}
+
+  defp info(%Record{} = record, instance, context) do
+    base = %{
+      id: record.id,
+      tenant_id: record.tenant_id,
+      key: record.external_key,
+      state: record.state,
+      host_id: record.host_id,
+      created_at: record.created_at,
+      last_access_at: record.last_access_at,
+      purge_after: record.purge_after,
+      table_count: record.table_count,
+      size_bytes: record.size_bytes,
+      stats_at: record.stats_at,
+      over_quota: Stats.over(instance.policy, record),
+      note: record.last_error
+    }
+
+    # The physical name is only useful to someone who may read content directly.
+    if Context.can?(context, :read_content),
+      do: Map.put(base, :physical_name, record.physical_name),
+      else: base
+  end
+end

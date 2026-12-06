@@ -9,6 +9,8 @@ defmodule VirtualDB.Host do
       normally the gateway network pattern.
     * `:provisioner` - `[username:, password:]`. This account is equivalent to root on the host.
     * `:canceller` - `[username:, password:]` with `CONNECTION ADMIN` only.
+    * `:reader` - optional `[username:, password:]` with `SELECT` on `` `vdb%`.* `` only. Needed for
+      admin inspection, admin SQL and export.
   """
 
   @enforce_keys [:id, :hostname, :provisioner, :canceller]
@@ -17,6 +19,7 @@ defmodule VirtualDB.Host do
     :hostname,
     :provisioner,
     :canceller,
+    :reader,
     port: 3306,
     ssl: [],
     account_host: "%",

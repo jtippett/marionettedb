@@ -1,0 +1,231 @@
+defmodule VirtualDB.LifecycleTest do
+  use ExUnit.Case, async: false
+
+  import VirtualDB.TestSupport
+  alias VirtualDB.{Admin, Context, Error, Instance, Lifecycle}
+
+  @slow "SELECT COUNT(*) FROM seq_1_to_100000 a JOIN seq_1_to_100000 b ON a.seq <> b.seq"
+
+  setup do
+    tenant = unique("tenant")
+    ctx = Context.new(VDB.Test, tenant_id: tenant)
+    {:ok, db} = VirtualDB.open(ctx, "thread-1", create: true)
+    {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT)")
+    {:ok, _} = VirtualDB.query(db, ctx, "INSERT INTO notes VALUES (1, 'kept')")
+
+    admin = Admin.Context.new(VDB.Test, principal: "ops@example.com", capabilities: [:inventory, :operate])
+    # The second node has the record cached before anything changes.
+    ctx2 = Context.new(VDB.Node2, tenant_id: tenant)
+    {:ok, db2} = VirtualDB.open(ctx2, "thread-1")
+    {:ok, _} = VirtualDB.query(db2, ctx2, "SELECT 1")
+
+    %{ctx: ctx, db: db, admin: admin, ctx2: ctx2, db2: db2, name: record(VDB.Test, db).physical_name}
+  end
+
+  defp exists(name) do
+    %{rows: [[dbs]]} = root!("SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = '#{name}'")
+    %{rows: [[users]]} = root!("SELECT COUNT(*) FROM mysql.user WHERE user = '#{name}'")
+    {dbs, users}
+  end
+
+  describe "suspend and resume" do
+    test "suspension is immediate on every node and ends work in flight", c do
+      in_flight = Task.async(fn -> VirtualDB.query(c.db2, c.ctx2, @slow) end)
+      Process.sleep(300)
+
+      assert {:ok, %{state: :suspended}} = Admin.suspend(c.admin, c.db.id)
+
+      # The statement running through the other node was killed by the server, well before its deadline.
+      assert {:error, %Error{category: category}} = Task.await(in_flight, 3_000)
+      assert category in [:unavailable, :timeout]
+
+      # The other node's cache still says "ready"; the server's refusal makes it look again.
+      assert {:error, %Error{category: :forbidden, message: "the database is suspended"}} =
+               VirtualDB.query(c.db2, c.ctx2, "SELECT 1")
+
+      assert {:error, %Error{category: :forbidden}} = VirtualDB.query(c.db, c.ctx, "SELECT 1")
+      assert {:error, %Error{category: :forbidden}} = VirtualDB.open(c.ctx, "thread-1")
+
+      # The lock is on the server, so even the right password no longer works.
+      assert {:error, {:engine, 4151, _}} = direct(VDB.Test, c.db)
+
+      assert {:ok, %{state: :suspended}} = Admin.suspend(c.admin, c.db.id), "suspending twice is fine"
+      assert {:ok, %{state: :ready, note: nil}} = Admin.resume(c.admin, c.db.id)
+      assert {:ok, %{rows: [[1, "kept"]]}} = VirtualDB.query(c.db, c.ctx, "SELECT * FROM notes")
+      assert {:ok, %{rows: [[1, "kept"]]}} = VirtualDB.query(c.db2, c.ctx2, "SELECT * FROM notes")
+    end
+  end
+
+  describe "delete, restore and purge" do
+    test "deletion needs the right confirmation", c do
+      assert {:error, %Error{category: :forbidden}} = Admin.delete(c.admin, c.db.id, confirmation: "wrong")
+      assert {:error, %Error{category: :forbidden}} = Admin.delete(c.admin, c.db.id, [])
+      assert {:ok, _} = VirtualDB.query(c.db, c.ctx, "SELECT 1")
+    end
+
+    test "a deleted database is unreachable at once and can be restored with all its data", c do
+      assert {:ok, %{state: :pending_deletion, purge_after: %DateTime{} = purge_after}} =
+               Admin.delete(c.admin, c.db.id, confirmation: "thread-1")
+
+      assert DateTime.diff(purge_after, DateTime.utc_now(), :hour) in 166..168
+
+      assert {:error, %Error{category: :not_found}} = VirtualDB.query(c.db2, c.ctx2, "SELECT 1")
+      assert {:error, %Error{category: :not_found}} = VirtualDB.query(c.db, c.ctx, "SELECT 1")
+      assert {:error, %Error{category: :not_found}} = VirtualDB.open(c.ctx, "thread-1")
+      assert {:error, %Error{category: :conflict}} = VirtualDB.open(c.ctx, "thread-1", create: true)
+      assert {:error, {:engine, 4151, _}} = direct(VDB.Test, c.db)
+      assert exists(c.name) == {1, 1}
+
+      # Nothing is purged before its time.
+      assert Lifecycle.purge_due(Instance.fetch!(VDB.Test)) == 0
+      assert exists(c.name) == {1, 1}
+
+      assert {:ok, %{state: :suspended, purge_after: nil}} = Admin.restore(c.admin, c.db.id)
+      assert {:ok, %{state: :ready}} = Admin.resume(c.admin, c.db.id)
+      assert {:ok, %{rows: [[1, "kept"]]}} = VirtualDB.query(c.db, c.ctx, "SELECT * FROM notes")
+      assert {:error, %Error{category: :conflict}} = Admin.restore(c.admin, c.db.id)
+    end
+
+    test "after the retention period the database is dropped and its key can be used again", c do
+      assert {:ok, %{state: :pending_deletion}} =
+               Admin.delete(c.admin, c.db.id, confirmation: "thread-1", retention_ms: 1)
+
+      Process.sleep(20)
+      assert Lifecycle.purge_due(Instance.fetch!(VDB.Test)) >= 1
+      assert exists(c.name) == {0, 0}
+      assert {:ok, %{state: :deleted}} = Admin.get(c.admin, c.db.id)
+      assert {:error, %Error{category: :not_found}} = Admin.restore(c.admin, c.db.id)
+      assert {:error, %Error{category: :not_found}} = VirtualDB.query(c.db, c.ctx, "SELECT 1")
+
+      {:ok, again} = VirtualDB.open(c.ctx, "thread-1", create: true)
+      assert again.id != c.db.id
+      assert record(VDB.Test, again).physical_name != c.name
+      assert {:error, %Error{code: 1146}} = VirtualDB.query(again, c.ctx, "SELECT * FROM notes")
+    end
+
+    test "a retention of zero purges immediately", c do
+      assert {:ok, %{state: :deleted}} =
+               Admin.delete(c.admin, c.db.id, confirmation: "thread-1", retention_ms: 0)
+
+      assert exists(c.name) == {0, 0}
+    end
+  end
+
+  describe "authorization and audit" do
+    test "each capability is needed for its own actions", c do
+      viewer = Admin.Context.new(VDB.Test, principal: "viewer", capabilities: [:inventory])
+      reader = Admin.Context.new(VDB.Test, principal: "reader", capabilities: [:read_content])
+
+      assert {:error, %Error{category: :forbidden}} = Admin.suspend(viewer, c.db.id)
+      assert {:error, %Error{category: :forbidden}} = Admin.delete(reader, c.db.id, confirmation: "thread-1")
+      assert {:error, %Error{category: :forbidden}} = Admin.describe(viewer, c.db.id)
+      assert {:error, %Error{category: :forbidden}} = Admin.query(viewer, "SELECT 1")
+      assert {:error, %Error{category: :forbidden}} = Admin.list(reader)
+      assert {:error, %Error{category: :forbidden}} = Admin.export(reader, c.db.id, :local)
+      assert {:error, %Error{category: :forbidden}} = Admin.reconcile(viewer)
+      assert {:ok, _} = VirtualDB.query(c.db, c.ctx, "SELECT 1")
+    end
+
+    test "privileged actions are recorded before and after, without secrets", c do
+      {:ok, _} = Admin.suspend(c.admin, c.db.id)
+      {:error, _} = Admin.delete(c.admin, c.db.id, confirmation: "nope")
+      {:ok, _} = Admin.resume(c.admin, c.db.id)
+
+      %{rows: rows} =
+        VirtualDB.TestRepo.query!(
+          "SELECT principal, action, outcome, detail, request_id FROM virtualdb_audit WHERE database_ids = ? ORDER BY id",
+          [c.db.id]
+        )
+
+      assert Enum.map(rows, fn [p, a, o, _, _] -> {p, a, o} end) == [
+               {"ops@example.com", "suspend", "attempt"},
+               {"ops@example.com", "suspend", "ok"},
+               {"ops@example.com", "delete", "attempt"},
+               {"ops@example.com", "delete", "forbidden"},
+               {"ops@example.com", "resume", "attempt"},
+               {"ops@example.com", "resume", "ok"}
+             ]
+
+      [[_, _, _, _, r1], [_, _, _, _, r1b] | _] = rows
+      assert r1 == r1b
+
+      text = inspect(rows)
+      refute text =~ c.name
+      refute text =~ Instance.secret(Instance.fetch!(VDB.Test), record(VDB.Test, c.db))
+    end
+
+    test "when the audit log cannot be written, nothing privileged happens", c do
+      broken =
+        Admin.Context.new(VDB.Node2, principal: "ops", capabilities: [:inventory, :read_content, :operate])
+
+      assert {:error, %Error{category: :unavailable, message: message}} = Admin.suspend(broken, c.db.id)
+      assert message =~ "audit"
+      assert {:error, %Error{category: :unavailable}} = Admin.query(broken, "SELECT 1")
+
+      assert {:error, %Error{category: :unavailable}} =
+               Admin.delete(broken, c.db.id, confirmation: "thread-1")
+
+      assert {:ok, %{state: :ready}} = Admin.get(broken, c.db.id)
+      assert {:ok, _} = VirtualDB.query(c.db, c.ctx, "SELECT 1")
+    end
+  end
+
+  describe "background work" do
+    test "the maintenance worker purges, measures and reconciles on its own" do
+      {:ok, registry} = VirtualDB.Registry.Memory.start_link()
+
+      {:ok, _} =
+        VirtualDB.start_link(
+          name: VDB.Background,
+          registry: {VirtualDB.Registry.Memory, registry},
+          host: host_opts(),
+          master_key: master_key(),
+          maintenance_interval_ms: 100,
+          reconcile_interval_ms: 100,
+          check_host: false
+        )
+
+      ctx = Context.new(VDB.Background, tenant_id: unique("tenant"))
+      admin = Admin.Context.new(VDB.Background, principal: "ops", capabilities: [:inventory, :operate])
+      {:ok, doomed} = VirtualDB.open(ctx, "doomed", create: true)
+      {:ok, kept} = VirtualDB.open(ctx, "kept", create: true)
+      {:ok, _} = VirtualDB.query(kept, ctx, "CREATE TABLE t (id INT)")
+      kept_name = record(VDB.Background, kept).physical_name
+      {:ok, _} = Admin.delete(admin, doomed.id, confirmation: "doomed", retention_ms: 50)
+      root!("ALTER USER '#{kept_name}'@'%' ACCOUNT LOCK")
+
+      wait_until(fn ->
+        match?({:ok, %{state: :deleted}}, Admin.get(admin, doomed.id)) and
+          match?({:ok, %{table_count: 1}}, Admin.get(admin, kept.id)) and
+          match?({:ok, _}, VirtualDB.query(kept, ctx, "SELECT 1"))
+      end)
+
+      assert exists(record(VDB.Background, doomed).physical_name) == {0, 0}
+    end
+  end
+
+  describe "host check" do
+    test "a reader account that can read the mysql schema is refused" do
+      root!("CREATE OR REPLACE USER 'vdb_badreader'@'%' IDENTIFIED BY 'bad-reader-pw' REQUIRE SSL")
+      root!("GRANT SELECT ON *.* TO 'vdb_badreader'@'%'")
+      on_exit(fn -> root!("DROP USER IF EXISTS 'vdb_badreader'@'%'") end)
+
+      host =
+        VirtualDB.Host.new(
+          Keyword.put(host_opts(), :reader, username: "vdb_badreader", password: "bad-reader-pw")
+        )
+
+      assert {:error, [problem]} = VirtualDB.Adapter.MariaDB.check_host(host)
+      assert problem =~ "reader account must not"
+      assert :ok = VirtualDB.Adapter.MariaDB.check_host(VirtualDB.Host.new(host_opts()))
+    end
+  end
+
+  defp wait_until(fun, attempts \\ 100) do
+    cond do
+      fun.() -> :ok
+      attempts == 0 -> flunk("condition was not met in time")
+      true -> Process.sleep(100) && wait_until(fun, attempts - 1)
+    end
+  end
+end

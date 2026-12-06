@@ -21,6 +21,9 @@ defmodule VirtualDB.Registry do
       :last_access_at,
       :purge_after,
       :last_error,
+      :table_count,
+      :size_bytes,
+      :stats_at,
       credential_version: 1,
       state: :provisioning,
       generation: 1
@@ -51,4 +54,25 @@ defmodule VirtualDB.Registry do
 
   @doc "Records approximate last-access times in bulk. Never called on the query path."
   @callback touch(handle, [{id :: String.t(), DateTime.t()}]) :: :ok
+
+  @doc """
+  One page of records ordered by id, and the cursor for the next page (or `nil`).
+
+  Options, all optional and combined with AND:
+
+    * `:state` - a state or a list of states. Without it, deleted records are included.
+    * `:tenant_id`, `:host_id`, `:physical_name` - exact matches.
+    * `:purge_due` - a `DateTime`; records whose `purge_after` is at or before it.
+    * `:limit` (default 100) and `:after` (a cursor from an earlier page).
+  """
+  @callback list(handle, keyword()) :: {[Record.t()], next :: String.t() | nil}
+
+  @doc """
+  Up to `limit` ready or suspended records whose size has never been measured
+  or that were used since it was, most recently used first.
+  """
+  @callback stats_candidates(handle, limit :: pos_integer()) :: [Record.t()]
+
+  @doc "Stores a size measurement (`:table_count`, `:size_bytes`, `:stats_at`). Does not change the generation."
+  @callback put_stats(handle, id :: String.t(), map()) :: :ok
 end

@@ -1,0 +1,184 @@
+defmodule VirtualDB.Lifecycle do
+  @moduledoc false
+  # State changes after creation. Each is a compare-and-set on the registry
+  # record followed (or preceded) by an idempotent change on the storage host,
+  # so a crash at any point leaves something the reconciler can finish.
+  #
+  # Suspension is enforced by the host: locking the account refuses new logins
+  # and killing its sessions ends work in flight. Every gateway node is
+  # therefore affected at once, with no coordination between them.
+
+  alias VirtualDB.{Audit, Cache, Error, Instance}
+  alias VirtualDB.Registry.Record
+
+  @cas_attempts 4
+
+  @spec suspend(Instance.t(), String.t(), String.t() | nil) :: {:ok, Record.t()} | {:error, Error.t()}
+  def suspend(%Instance{} = instance, id, reason \\ nil) do
+    with {:ok, record} <-
+           cas(instance, id, fn
+             %Record{state: :ready} -> {:update, %{state: :suspended, last_error: reason}}
+             %Record{state: :suspended} -> :keep
+             record -> wrong_state(record)
+           end),
+         :ok <- lock(instance, record) do
+      {:ok, record}
+    end
+  end
+
+  @spec resume(Instance.t(), String.t()) :: {:ok, Record.t()} | {:error, Error.t()}
+  def resume(%Instance{} = instance, id) do
+    with {:ok, %Record{} = record} <- fetch(instance, id),
+         :ok <- if(record.state in [:ready, :suspended], do: :ok, else: wrong_state(record)),
+         :ok <- host(instance.adapter.unlock(instance.host, record.physical_name)) do
+      cas(instance, id, fn
+        %Record{state: :suspended} -> {:update, %{state: :ready, last_error: nil}}
+        %Record{state: :ready} -> :keep
+        record -> wrong_state(record)
+      end)
+    end
+  end
+
+  @doc """
+  Marks the database deleted and locks it. Its data stays on the host until
+  `purge_after`, during which `restore/2` brings it back. With a retention of
+  zero it is purged immediately.
+  """
+  @spec delete(Instance.t(), String.t(), non_neg_integer()) :: {:ok, Record.t()} | {:error, Error.t()}
+  def delete(%Instance{} = instance, id, retention_ms) when is_integer(retention_ms) and retention_ms >= 0 do
+    purge_after = DateTime.add(DateTime.utc_now(), retention_ms, :millisecond)
+
+    with {:ok, record} <-
+           cas(instance, id, fn
+             %Record{state: state} when state in [:ready, :suspended] ->
+               {:update, %{state: :pending_deletion, purge_after: purge_after}}
+
+             %Record{state: :pending_deletion} ->
+               :keep
+
+             record ->
+               wrong_state(record)
+           end),
+         :ok <- lock(instance, record) do
+      if retention_ms == 0, do: purge(instance, record), else: {:ok, record}
+    end
+  end
+
+  @spec restore(Instance.t(), String.t()) :: {:ok, Record.t()} | {:error, Error.t()}
+  def restore(%Instance{} = instance, id) do
+    cas(instance, id, fn
+      %Record{state: :pending_deletion} -> {:update, %{state: :suspended, purge_after: nil}}
+      record -> wrong_state(record)
+    end)
+  end
+
+  @doc "Drops the database and account of a record that is pending deletion or already purging."
+  @spec purge(Instance.t(), Record.t()) :: {:ok, Record.t()} | {:error, Error.t()}
+  def purge(%Instance{} = instance, %Record{id: id}) do
+    with {:ok, record} <-
+           cas(instance, id, fn
+             %Record{state: :pending_deletion} -> {:update, %{state: :purging}}
+             %Record{state: :purging} -> :keep
+             record -> wrong_state(record)
+           end) do
+      result =
+        with :ok <- host(instance.adapter.drop(instance.host, record.physical_name)),
+             {:ok, %{database: false, account: false}} <-
+               instance.adapter.exists(instance.host, record.physical_name) do
+          cas(instance, id, fn
+            %Record{state: :purging} -> {:update, %{state: :deleted, purge_after: nil, last_error: nil}}
+            record -> wrong_state(record)
+          end)
+        else
+          {:error, %Error{} = error} -> {:error, error}
+          _ -> {:error, Error.new(:unavailable, "the database could not be removed from the storage host")}
+        end
+
+      outcome = if match?({:ok, _}, result), do: :ok, else: :unavailable
+      _ = Audit.note(instance, :purge, [id], outcome)
+      :telemetry.execute([:virtualdb, :purge], %{count: 1}, %{instance: instance.name, result: outcome})
+
+      if outcome != :ok do
+        _ =
+          Instance.registry(instance, :update, [
+            id,
+            record.generation,
+            %{last_error: "purge failed; it will be retried"}
+          ])
+      end
+
+      result
+    end
+  end
+
+  @doc "Purges every record whose retention has run out. Returns how many were purged."
+  @spec purge_due(Instance.t()) :: non_neg_integer()
+  def purge_due(%Instance{} = instance), do: purge_due(instance, nil, 0)
+
+  defp purge_due(instance, cursor, count) do
+    {records, next} =
+      Instance.registry(instance, :list, [
+        [state: :pending_deletion, purge_due: DateTime.utc_now(), host_id: instance.host.id, after: cursor]
+      ])
+
+    count = count + Enum.count(records, &match?({:ok, _}, purge(instance, &1)))
+    if next, do: purge_due(instance, next, count), else: count
+  end
+
+  # ---- helpers -----------------------------------------------------------
+
+  @doc false
+  def fetch(instance, id) do
+    case Instance.registry(instance, :fetch_by_id, [id]) do
+      {:ok, %Record{host_id: host_id} = record} when host_id == instance.host.id -> {:ok, record}
+      _ -> {:error, Error.new(:not_found, "no such database")}
+    end
+  end
+
+  defp cas(instance, id, decide, attempts \\ @cas_attempts) do
+    with {:ok, record} <- fetch(instance, id) do
+      case decide.(record) do
+        :keep ->
+          {:ok, Cache.put(instance, record)}
+
+        {:update, changes} ->
+          case Instance.registry(instance, :update, [id, record.generation, changes]) do
+            {:ok, updated} ->
+              {:ok, Cache.put(instance, updated)}
+
+            {:error, :stale} when attempts > 1 ->
+              cas(instance, id, decide, attempts - 1)
+
+            {:error, :stale} ->
+              {:error, Error.new(:conflict, "the database is being changed by another operation; try again")}
+          end
+
+        {:error, %Error{}} = error ->
+          error
+      end
+    end
+  end
+
+  defp lock(instance, record) do
+    case instance.adapter.lock(instance.host, record.physical_name) do
+      :ok ->
+        :ok
+
+      {:error, _} ->
+        # The registry already refuses requests. The reconciler locks the account when the host is back.
+        {:error,
+         Error.new(
+           :unavailable,
+           "the change is recorded, but the storage host could not be reached to end open sessions"
+         )}
+    end
+  end
+
+  defp host(:ok), do: :ok
+  defp host({:error, _}), do: {:error, Error.new(:unavailable, "the storage host could not be reached")}
+
+  defp wrong_state(%Record{state: :deleted}), do: {:error, Error.new(:not_found, "no such database")}
+
+  defp wrong_state(%Record{state: state}),
+    do: {:error, Error.new(:conflict, "the database is #{String.replace(Atom.to_string(state), "_", " ")}")}
+end

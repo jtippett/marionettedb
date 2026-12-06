@@ -60,4 +60,62 @@ defmodule VirtualDB.Registry.Memory do
       end)
     end)
   end
+
+  @impl true
+  def list(agent, opts) do
+    limit = Keyword.get(opts, :limit, 100)
+    cursor = Keyword.get(opts, :after)
+
+    states =
+      case Keyword.get(opts, :state) do
+        nil -> nil
+        list -> List.wrap(list)
+      end
+
+    page =
+      agent
+      |> Agent.get(&Map.values/1)
+      |> Enum.filter(fn r ->
+        (cursor == nil or r.id > cursor) and (states == nil or r.state in states) and
+          match_opt(opts, :tenant_id, r.tenant_id) and match_opt(opts, :host_id, r.host_id) and
+          match_opt(opts, :physical_name, r.physical_name) and
+          case Keyword.get(opts, :purge_due) do
+            nil -> true
+            at -> r.purge_after != nil and DateTime.compare(r.purge_after, at) != :gt
+          end
+      end)
+      |> Enum.sort_by(& &1.id)
+      |> Enum.take(limit)
+
+    {page, if(length(page) == limit, do: List.last(page).id)}
+  end
+
+  defp match_opt(opts, key, value) do
+    case Keyword.get(opts, key) do
+      nil -> true
+      wanted -> wanted == value
+    end
+  end
+
+  @impl true
+  def stats_candidates(agent, limit) do
+    agent
+    |> Agent.get(&Map.values/1)
+    |> Enum.filter(fn r ->
+      r.state in [:ready, :suspended] and
+        (r.stats_at == nil or
+           (r.last_access_at != nil and DateTime.compare(r.last_access_at, r.stats_at) == :gt))
+    end)
+    |> Enum.sort_by(&(&1.last_access_at || &1.created_at), {:desc, DateTime})
+    |> Enum.take(limit)
+  end
+
+  @impl true
+  def put_stats(agent, id, stats) do
+    Agent.update(agent, fn recs ->
+      if Map.has_key?(recs, id),
+        do: Map.update!(recs, id, &struct!(&1, Map.take(stats, [:table_count, :size_bytes, :stats_at]))),
+        else: recs
+    end)
+  end
 end

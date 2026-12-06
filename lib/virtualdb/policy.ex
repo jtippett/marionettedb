@@ -12,7 +12,18 @@ defmodule VirtualDB.Policy do
             max_rows: 1_000,
             max_result_bytes: 2_097_152,
             max_databases_per_tenant: 1_000,
-            max_concurrent_executions: 200
+            max_concurrent_executions: 200,
+            # Lifecycle and administration.
+            deletion_retention_ms: 7 * 24 * 3_600_000,
+            admin_query_timeout_ms: 30_000,
+            admin_max_rows: 10_000,
+            admin_max_result_bytes: 16 * 1_048_576,
+            export_timeout_ms: 300_000,
+            # Soft quotas, checked by background measurement.
+            max_database_bytes: 100 * 1_048_576,
+            max_tables: 100,
+            quota_action: :report,
+            stats_batch: 100
 
   @type t :: %__MODULE__{}
 
