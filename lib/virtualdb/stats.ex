@@ -40,12 +40,21 @@ defmodule VirtualDB.Stats do
   end
 
   @doc "Which soft limits a measurement exceeds."
-  def over(policy, %{table_count: tables, size_bytes: bytes}) do
-    Enum.filter([:size, :tables], fn
+  def over(policy, %{table_count: tables, size_bytes: bytes} = stats) do
+    allocated = Map.get(stats, :allocated_bytes)
+    allocated_limit = allocated_limit(policy)
+
+    Enum.filter([:size, :allocated, :tables], fn
       :size -> is_integer(bytes) and policy.max_database_bytes != nil and bytes > policy.max_database_bytes
+      :allocated -> is_integer(allocated) and allocated_limit != nil and allocated > allocated_limit
       :tables -> is_integer(tables) and policy.max_tables != nil and tables > policy.max_tables
     end)
   end
+
+  @doc "The limit on allocated file space, or nil for none."
+  def allocated_limit(%{max_allocated_bytes: limit}) when is_integer(limit), do: limit
+  def allocated_limit(%{max_database_bytes: size}) when is_integer(size), do: 3 * size
+  def allocated_limit(_), do: nil
 
   defp check_quota(instance, record, stats) do
     case over(instance.policy, stats) do
@@ -55,7 +64,11 @@ defmodule VirtualDB.Stats do
       exceeded ->
         :telemetry.execute(
           [:virtualdb, :quota, :exceeded],
-          %{size_bytes: stats.size_bytes, table_count: stats.table_count},
+          %{
+            size_bytes: stats.size_bytes,
+            allocated_bytes: stats.allocated_bytes,
+            table_count: stats.table_count
+          },
           %{instance: instance.name, exceeded: exceeded}
         )
 

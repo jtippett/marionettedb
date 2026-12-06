@@ -40,6 +40,9 @@ defmodule VirtualDB.ExportTest do
       )
 
     {:ok, _} = VirtualDB.query(c.db, c.ctx, "CREATE TABLE empty_table (id INT)")
+    # A table of generated columns only still has rows.
+    {:ok, _} = VirtualDB.query(c.db, c.ctx, "CREATE TABLE gen_only (seven INT AS (7) VIRTUAL)")
+    {:ok, _} = VirtualDB.query(c.db, c.ctx, "INSERT INTO gen_only () VALUES (), (), ()")
 
     # Awkward values go in as root so the gateway's own limits are not what is being tested.
     root_client!(c.name, ~S"""
@@ -61,8 +64,15 @@ defmodule VirtualDB.ExportTest do
     INSERT INTO child VALUES (1, 1), (2, 3);
     """)
 
-    assert {:ok, %{location: path, tables: 3, rows: 3005}} = Admin.export(c.admin, c.db.id, :local)
-    assert Path.dirname(path) == export_dir() and Path.basename(path) =~ ~r/\A#{c.db.id}-\d{8}T\d{6}Z\.sql\z/
+    assert {:ok, %{location: path, tables: 4, rows: 3008, max_statement_bytes: largest}} =
+             Admin.export(c.admin, c.db.id, :local)
+
+    # The 300,000-byte blob is written in hex, so one statement is at least twice that.
+    assert largest > 600_000
+
+    assert Path.dirname(path) == export_dir() and
+             Path.basename(path) =~ ~r/\A#{c.db.id}-\d{8}T\d{6}Z-[0-9a-f]{6}\.sql\z/
+
     assert File.stat!(path).mode |> Bitwise.band(0o777) == 0o600
     dump = File.read!(path)
     refute dump =~ c.name, "the dump names no database, so it loads anywhere"
@@ -79,6 +89,8 @@ defmodule VirtualDB.ExportTest do
       )
 
     assert out == ""
+
+    assert %{rows: [[7], [7], [7]]} = root!("SELECT seven FROM `#{target}`.gen_only")
 
     for table <- ~w(everything child empty_table) do
       assert root!("CHECKSUM TABLE `#{c.name}`.`#{table}`").rows |> hd() |> List.last() ==
@@ -117,7 +129,7 @@ defmodule VirtualDB.ExportTest do
                "SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = '#{target}'"
              )
 
-    # The database was only suspended for the duration.
+    # The database was never suspended.
     assert {:ok, %{state: :ready, note: nil}} = Admin.get(c.admin, c.db.id)
     assert {:ok, %{rows: [[3003]]}} = VirtualDB.query(c.db, c.ctx, "SELECT COUNT(*) FROM everything")
   end
@@ -129,14 +141,29 @@ defmodule VirtualDB.ExportTest do
     assert {:ok, %{state: :suspended}} = Admin.get(c.admin, c.db.id)
   end
 
-  test "requests are refused while an export runs" do
+  test "a table the export cannot reproduce fails it instead of being left out", c do
+    {:ok, _} = VirtualDB.query(c.db, c.ctx, "CREATE TABLE plain (id INT)")
+    # The gateway refuses this statement; it is created behind its back.
+    assert {:error, %Error{category: :unsupported_sql}} =
+             VirtualDB.query(c.db, c.ctx, "CREATE TABLE history (id INT) WITH SYSTEM VERSIONING")
+
+    {:ok, _} = direct_sql(VDB.Test, c.db, "CREATE TABLE history (id INT) WITH SYSTEM VERSIONING")
+
+    assert {:error, %Error{category: :unsupported_sql, message: message}} =
+             Admin.export(c.admin, c.db.id, :local)
+
+    assert message =~ "history" and message =~ "nothing was exported"
+    assert Path.wildcard(Path.join(export_dir(), "#{c.db.id}-*")) == []
+  end
+
+  test "an export is one point in time and stops nothing" do
     # Observed through a destination that calls back into the test.
     defmodule Probe do
       @behaviour VirtualDB.Export
       def open(pid, _), do: {:ok, pid}
 
-      def write(pid, _) do
-        send(pid, {:writing, self()})
+      def write(pid, data) do
+        send(pid, {:writing, self(), IO.iodata_to_binary(data)})
         receive do: (:go -> :ok), after: (5_000 -> {:error, :no_reply})
       end
 
@@ -159,35 +186,73 @@ defmodule VirtualDB.ExportTest do
     admin = Admin.Context.new(VDB.Probe, principal: "ops", capabilities: [:inventory, :operate])
     {:ok, db} = VirtualDB.open(ctx, "x", create: true)
     {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE t (id INT)")
+    {:ok, _} = VirtualDB.query(db, ctx, "INSERT INTO t VALUES (111)")
 
+    # Lets the rest of a dump through and returns what was written.
+    drain = fn ->
+      Stream.repeatedly(fn ->
+        receive do
+          {:writing, w, data} ->
+            send(w, :go)
+            data
+        after
+          300 -> :done
+        end
+      end)
+      |> Enum.take_while(&(&1 != :done))
+      |> Enum.join()
+    end
+
+    # The export has taken its snapshot by the time it writes the header. A
+    # write made now succeeds, and is not in the dump.
     export = Task.async(fn -> Admin.export(admin, db.id, :probe) end)
-    assert_receive {:writing, writer}, 5_000
-    assert {:error, %Error{category: :forbidden}} = VirtualDB.query(db, ctx, "INSERT INTO t VALUES (1)")
+    assert_receive {:writing, writer, _header}, 5_000
+    assert {:ok, _} = VirtualDB.query(db, ctx, "INSERT INTO t VALUES (222)")
     send(writer, :go)
+    dump = drain.()
+    assert {:ok, %{location: "probe", rows: 1}} = Task.await(export, 10_000)
+    assert dump =~ "(111)" and not (dump =~ "(222)")
 
-    # Let the rest of the dump through.
-    Stream.repeatedly(fn ->
-      receive do
-        {:writing, w} -> send(w, :go)
-      after
-        200 -> :done
-      end
-    end)
-    |> Enum.find(&(&1 == :done))
+    # An operator's suspension during an export is not undone by it, and two exports can overlap.
+    first = Task.async(fn -> Admin.export(admin, db.id, :probe) end)
+    assert_receive {:writing, writer, _}, 5_000
+    second = Task.async(fn -> Admin.export(admin, db.id, :probe) end)
+    assert_receive {:writing, writer2, _}, 5_000
+    assert {:ok, %{state: :suspended}} = Admin.suspend(admin, db.id)
+    send(writer, :go)
+    send(writer2, :go)
+    drain.()
+    assert {:ok, %{rows: 2}} = Task.await(first, 10_000)
+    assert {:ok, %{rows: 2}} = Task.await(second, 10_000)
+    assert {:ok, %{state: :suspended}} = Admin.get(admin, db.id)
+    assert {:ok, %{state: :ready}} = Admin.resume(admin, db.id)
 
-    assert {:ok, %{location: "probe"}} = Task.await(export, 10_000)
-    assert {:ok, _} = VirtualDB.query(db, ctx, "INSERT INTO t VALUES (1)")
+    # A table emptied, rebuilt or dropped under the export fails it cleanly:
+    # the dump is never a mix of the snapshot and something newer.
+    for change <- ["TRUNCATE TABLE t", "ALTER TABLE t FORCE", "DROP TABLE t"] do
+      {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE IF NOT EXISTS t (id INT)")
+      {:ok, _} = VirtualDB.query(db, ctx, "INSERT INTO t VALUES (333)")
+      export = Task.async(fn -> Admin.export(admin, db.id, :probe) end)
+      assert_receive {:writing, writer, _}, 5_000
+      assert {:ok, _} = VirtualDB.query(db, ctx, change)
+      send(writer, :go)
+      drain.()
+      assert {:error, %Error{category: :conflict, message: message}} = Task.await(export, 10_000), change
+      assert message =~ "run it again"
+      assert_receive :aborted
+    end
 
-    # A destination that fails: the partial export is discarded and the database is resumed.
+    {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE t (id INT)")
+
+    # A destination that fails: the partial export is discarded.
     export = Task.async(fn -> Admin.export(admin, db.id, :probe) end)
-    assert_receive {:writing, writer}, 5_000
+    assert_receive {:writing, writer, _}, 5_000
     Process.exit(writer, :kill)
     assert {:error, %Error{}} = Task.await(export, 10_000)
     assert_receive :aborted
     assert {:ok, %{state: :ready}} = Admin.get(admin, db.id)
 
     assert {:error, %Error{category: :unavailable}} = Admin.export(admin, db.id, :broken)
-    assert {:ok, %{state: :ready}} = Admin.get(admin, db.id)
     assert {:error, %Error{category: :not_found}} = Admin.export(admin, db.id, :unconfigured)
     assert {:error, %Error{category: :not_found}} = Admin.export(admin, "missing", :probe)
   end

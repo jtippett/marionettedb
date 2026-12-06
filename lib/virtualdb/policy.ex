@@ -21,6 +21,9 @@ defmodule VirtualDB.Policy do
             export_timeout_ms: 300_000,
             # Soft quotas, checked by background measurement.
             max_database_bytes: 100 * 1_048_576,
+            # Limit on file space held, including space freed by DELETE but not yet
+            # returned. nil means three times max_database_bytes.
+            max_allocated_bytes: nil,
             max_tables: 100,
             quota_action: :restrict,
             stats_batch: 100

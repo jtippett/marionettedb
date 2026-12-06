@@ -106,10 +106,12 @@ defmodule VirtualDB.Admin do
          {:ok, default} <- default_database(instance, Keyword.get(opts, :database)),
          {:ok, names} <- resolve(instance, Keyword.get(opts, :databases, %{})),
          {:ok, sql} <- substitute(sql, names),
-         :ok <- read_only(sql) do
+         :ok <- read_only(sql),
+         :ok <- VirtualDB.check_params(params, instance.policy) do
       ids =
         Enum.uniq(
-          List.wrap(Keyword.get(opts, :database)) ++ Map.values(Map.new(Keyword.get(opts, :databases, %{})))
+          List.wrap(Keyword.get(opts, :database)) ++
+            Map.values(Map.new(Keyword.get(opts, :databases, %{}))) ++ named_directly(instance, sql)
         )
 
       fingerprint = :crypto.hash(:sha256, sql) |> Base.encode16(case: :lower) |> binary_part(0, 16)
@@ -230,19 +232,28 @@ defmodule VirtualDB.Admin do
   end
 
   defp substitute(sql, names) do
-    missing =
-      ~r/\{\{([^{}]*)\}\}/
-      |> Regex.scan(sql, capture: :all_but_first)
-      |> List.flatten()
-      |> Enum.reject(&Map.has_key?(names, &1))
+    case Filter.substitute(sql, names) do
+      {:ok, sql} ->
+        {:ok, sql}
 
-    case missing do
-      [] ->
-        {:ok, Regex.replace(~r/\{\{([^{}]*)\}\}/, sql, fn _, key -> "`#{Map.fetch!(names, key)}`" end)}
-
-      [first | _] ->
-        {:error, Error.new(:invalid_sql, "no database was given for the placeholder {{#{first}}}")}
+      {:error, key} ->
+        {:error, Error.new(:invalid_sql, "no database was given for the placeholder {{#{key}}}")}
     end
+  end
+
+  # Databases the SQL names by physical name rather than through a placeholder
+  # still belong in the audit entry.
+  defp named_directly(instance, sql) do
+    ~r/vdb[0-9a-f]{24}/
+    |> Regex.scan(sql)
+    |> List.flatten()
+    |> Enum.uniq()
+    |> Enum.flat_map(fn name ->
+      case Instance.registry(instance, :list, [[physical_name: name, limit: 1]]) do
+        {[%Record{id: id}], _} -> [id]
+        _ -> []
+      end
+    end)
   end
 
   defp read_only(sql) do
@@ -290,6 +301,7 @@ defmodule VirtualDB.Admin do
       purge_after: record.purge_after,
       table_count: record.table_count,
       size_bytes: record.size_bytes,
+      allocated_bytes: record.allocated_bytes,
       stats_at: record.stats_at,
       over_quota: Stats.over(instance.policy, record),
       restricted: instance.policy.quota_action == :restrict and Stats.over(instance.policy, record) != [],

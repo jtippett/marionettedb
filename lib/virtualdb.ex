@@ -69,12 +69,18 @@ defmodule VirtualDB do
     with :ok <- check_key(context, key) do
       create? = Keyword.get(opts, :create, false)
 
-      case Cache.by_key(instance, context.tenant_id, key) do
+      case lookup(instance, context.tenant_id, key) do
         {:ok, %Record{state: state}} when state in [:pending_deletion, :purging] and create? ->
           {:error, Error.new(:conflict, "a database with this key was deleted and has not been purged yet")}
 
+        {:ok, %Record{state: :provisioning}} when create? ->
+          # Another caller is creating it, or one died trying. Wait, and take over if it stalled.
+          if context.can_create,
+            do: instance |> Provisioner.wait(context.tenant_id, key) |> opened(context, key),
+            else: {:error, Error.new(:unavailable, "the database is still being created")}
+
         {:ok, record} ->
-          with :ok <- usable(record), do: {:ok, handle(record)}
+          opened({:ok, record}, context, key)
 
         :error ->
           cond do
@@ -85,12 +91,32 @@ defmodule VirtualDB do
               {:error, Error.new(:forbidden, "this caller may not create databases")}
 
             true ->
-              with {:ok, record} <- Provisioner.create(instance, context.tenant_id, key),
-                   do: {:ok, handle(record)}
+              instance |> Provisioner.create(context.tenant_id, key) |> opened(context, key)
           end
       end
     end
   end
+
+  # A cached record that is not ready may be out of date: a database resumed or
+  # purged on another node should be seen here straight away.
+  defp lookup(instance, tenant_id, key) do
+    case Cache.by_key(instance, tenant_id, key) do
+      {:ok, %Record{state: state}} when state != :ready -> Cache.by_key(instance, tenant_id, key, fresh: true)
+      other -> other
+    end
+  end
+
+  defp opened({:ok, %Record{} = record}, context, key) do
+    # A registry that compares text loosely (ignoring case, say) could return
+    # another tenant's record. The handle is only given for an exact match.
+    if record.tenant_id == context.tenant_id and record.external_key == key do
+      with :ok <- usable(record), do: {:ok, handle(record)}
+    else
+      {:error, Error.new(:conflict, "this key is too similar to an existing one")}
+    end
+  end
+
+  defp opened({:error, _} = error, _context, _key), do: error
 
   @doc """
   Runs one statement.
@@ -226,7 +252,9 @@ defmodule VirtualDB do
           case Filter.growth(sql) do
             :none -> false
             :new_table -> true
-            _ -> :size in over
+            # Rebuilding a table is how allocated space is given back.
+            :alter -> :size in over
+            _ -> :size in over or :allocated in over
           end
         end)
 
@@ -260,14 +288,26 @@ defmodule VirtualDB do
           "its size limit (about #{Float.round(record.size_bytes / 1_048_576, 1)} MiB used of " <>
             "#{Float.round(policy.max_database_bytes / 1_048_576, 1)} MiB)"
 
+        :allocated ->
+          "its file space limit (about #{Float.round(record.allocated_bytes / 1_048_576, 1)} MiB held of " <>
+            "#{Float.round(Stats.allocated_limit(policy) / 1_048_576, 1)} MiB)"
+
         :tables ->
           "its table limit (#{record.table_count} of #{policy.max_tables})"
       end)
 
     fix =
-      if :size in over,
-        do: "Delete rows or drop tables, then retry; freed space can take a few seconds to register.",
-        else: "Drop a table, then retry."
+      cond do
+        :size in over ->
+          "Delete rows or drop tables, then retry; freed space can take a few seconds to register."
+
+        :allocated in over ->
+          "Deleting rows does not shrink files: run TRUNCATE TABLE or DROP TABLE, or rebuild a table " <>
+            "with ALTER TABLE <name> FORCE, then retry."
+
+        true ->
+          "Drop a table, then retry."
+      end
 
     "this database is over #{what}. Reads, DELETE, TRUNCATE and DROP still work. " <> fix
   end
@@ -359,7 +399,8 @@ defmodule VirtualDB do
     end
   end
 
-  defp check_params(params, policy) do
+  @doc false
+  def check_params(params, policy) do
     cond do
       length(params) > policy.max_params ->
         {:error, Error.new(:quota_exceeded, "at most #{policy.max_params} parameters are allowed")}

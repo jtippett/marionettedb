@@ -288,7 +288,7 @@ The registry stores only `credential_version`. Rotating one account means increm
 
 All three were tested. The admin reader reads and joins across every tenant database, sees their sizes through `information_schema`, and is refused on the `mysql` schema. It must not hold a global `SELECT`, which would expose every account's password hash.
 
-**The provisioning account is equivalent to root.** `CREATE USER` allows changing any account's password, including root's; the spike did exactly that. MariaDB has no narrower privilege for managing accounts. The provisioning credential must be protected like a root credential, used only by the lifecycle worker, and never held by the query path. It can create only `vdb…` databases and cannot read tenant data unless it grants itself access.
+**The provisioning account is equivalent to root.** `CREATE USER` allows changing any account's password, including root's; the spike did exactly that. MariaDB has no narrower privilege for managing accounts. The provisioning credential must be protected like a root credential. In v1 the gateway process holds it (decided, §14): it is used for provisioning, lifecycle changes and repair, never for tenant statements. It can create only `vdb…` databases and cannot read tenant data unless it grants itself access.
 
 **The cancellation account can do slightly more than cancel.** `CONNECTION ADMIN` also allows changing connection-related global settings such as `max_connections`. It cannot read any data or see other sessions in the process list, so the gateway must supply the connection ID.
 
@@ -312,10 +312,12 @@ The filter is not needed for data isolation; grants provide that. It is needed f
 | `SET STATEMENT … FOR …` | Same, for one statement | Filter |
 | `CREATE TABLE … DATA DIRECTORY='/path'` | Writes table files anywhere the server can write, outside the data directory and its backups | Filter |
 | `XA PREPARE`, then disconnect | Leaves a transaction open indefinitely, holding back cleanup server-wide | Filter; reconciler rolls back strays |
-| `GET_LOCK` | Named locks are one namespace for the whole server; one tenant can block another's lock | Filter |
+| `GET_LOCK`, however the name is written | Named locks are one namespace for the whole server; one tenant can block another's lock. The server resolves function names when backtick-quoted and without regard to case or accents, so `` `GET_LOCK`(…) `` and `ſLEEP(…)` both run | Filter, on any name in call position that the server would read as a denied function |
+| Partitioned tables | 200 partitions are 200 files counted as one table | Filter |
+| System-versioned tables and sequences | An export cannot reproduce them | Filter; an export that meets one fails instead of leaving it out |
 | Executable comments (`/*! … */`, `/*M! … */`) | The server runs their contents, so anything hidden in one bypasses a filter that treats them as comments | Filter rejects them outright |
 | Several statements in one text-protocol query | MyXQL always enables this, and the server runs them all | Prepared statements only (§8) |
-| `SHOW GLOBAL STATUS`, `SHOW VARIABLES`, `SHOW PLUGINS` | Server-wide metadata | Filter |
+| `SHOW GLOBAL STATUS`, `SHOW VARIABLES`, `SHOW PLUGINS`, `SHOW FULL PROCESSLIST`, `@@variable`, and the `information_schema` tables for status, variables, plugins and the process list | Server-wide metadata | Filter |
 | Drop, recreate or alter its own database; change its own password | Self-inflicted; breaks the tenant's own access | Filter; repaired if it happens (§6.4) |
 
 Everything else unwanted is refused by the server itself, and was tested: other tenants' data, the `mysql` schema, files (`INTO OUTFILE`, `LOAD DATA`, `LOAD_FILE`), views, routines, triggers, events, temporary tables, table locks, other storage engines, killing other sessions, and all administrative statements.
@@ -326,13 +328,17 @@ Everything else unwanted is refused by the server itself, and was tested: other 
 - tokenizes with exact handling of string literals, quoted identifiers and comments, and fails closed on anything unterminated or ambiguous;
 - treats a statement starting with `WITH` according to the statement the clause belongs to, since MariaDB accepts `WITH … UPDATE` and `WITH … DELETE` (tested on 12.3.4; it rejects `WITH … INSERT`);
 - accepts only these leading forms: `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `TRUNCATE`, `CREATE`/`ALTER`/`DROP`/`RENAME` of a `TABLE` or `INDEX`, `DESCRIBE`, `EXPLAIN`, and `SHOW` for tables, columns, indexes, `CREATE TABLE` and warnings;
-- rejects a short list of bare words wherever they appear outside quotes: `DIRECTORY`, the user-lock functions, `SLEEP`, `BENCHMARK`, `OUTFILE`, `DUMPFILE`, `LOAD_FILE`.
+- rejects a short list of bare words wherever they appear outside quotes: `DIRECTORY`, the user-lock functions, `SLEEP`, `BENCHMARK`, `OUTFILE`, `DUMPFILE`, `LOAD_FILE`;
+- rejects the denied functions in call position (a name followed by `(`) whether quoted or not, treating any accented or look-alike letter as a match;
+- rejects `@@`, the server-wide `information_schema` tables, and in DDL the words for partitioning, system versioning and sequences.
 
 The gateway opens every connection with the pinned character set and SQL mode, which the filter's tokenizing rules assume. A tenant cannot change either, because that needs `SET`.
 
 Rejected statements return `:unsupported_sql` with a message the agent can act on, for example telling it to backtick-quote a column named `directory`.
 
 **Evidence.** The prototype was fuzzed against the real server with 100,000 obfuscated attack statements (comment tricks, executable-comment variants, quoting and escaping tricks, unusual whitespace, stacked statements). The filter accepted 23,095 of them, in every case because the attack was inert: inside a string or comment, or part of an allowed statement. Each accepted statement was run as a tenant, and the server's own per-session command counters and session state were checked afterwards. The server executed 3,163 and rejected the rest as syntax errors. In no case did the server run a command outside the allowed set, change a session limit, take a lock, or place a file outside the data directory. That is one seeded run with a hand-written generator: good evidence, not proof. The fuzz belongs in the permanent test suite, and the filter should still get independent review.
+
+**The review found what the fuzz missed.** The generator never produced a backtick-quoted function call, and `` SELECT `GET_LOCK`('x', 0) `` passed the filter and ran. Checking the fix turned up a second form, `ſLEEP(0)`, which the server also runs. Both are now refused and in the generator, which also checks that the filter's read, write or DDL label never understates what the server ran. 20,000 candidates pass.
 
 **Known gap.** A tenant's unfiltered query on `information_schema.tables` makes the server check every database on the host: 0.7 seconds at 50,000 databases. It returns only the tenant's own tables and is bounded by the statement deadline, but it is disproportionate work. `describe/2` should use queries scoped to the tenant's own database, which took 4 ms at any scale. Whether to restrict raw `information_schema` queries is an open question (§14).
 
@@ -368,7 +374,7 @@ The last column is why the filter must block `SET` (§7.3). With it blocked, eac
 
 **Noisy neighbours.** With 16 abusive tenants each running CPU-heavy joins, disk spills and bulk writes back to back, within their limits, 32 ordinary tenants on the same 16-core host saw p95 request latency rise from 11 ms to 64 ms. Nothing failed. That is the measured cost of sharing a server: latency degrades by a small multiple and does not collapse. Tenants who cannot accept that need a dedicated host.
 
-**Quotas are soft.** Size from `information_schema` is approximate and lags. Measure in the background, refuse statements that would grow a database over its limit while still allowing reads and clean-up, and enforce host-wide disk headroom. Do not describe these as hard quotas.
+**Quotas are soft.** Size from `information_schema` is approximate and lags: after a bulk load into an empty table it stayed near zero for more than 12 seconds, and caught up within 30. Measure in the background, refuse statements that would grow a database over its limit while still allowing reads and clean-up, and enforce host-wide disk headroom. Two sizes are tracked: space in use, which `DELETE` lowers, and space allocated, which only `TRUNCATE`, `DROP` or a table rebuild lowers. Without the second, a tenant could fill and empty one table after another and hold unlimited disk while measuring as empty. Do not describe these as hard quotas.
 
 ## 8. Connections and OTP structure
 
@@ -394,7 +400,7 @@ Use InnoDB with durable commit settings (`innodb_flush_log_at_trx_commit=1`, and
 
 Physical backup and point-in-time recovery are host-level and use standard MariaDB tooling. Back up the registry and the host, and test reconciliation after restoring them to different points in time.
 
-**Export** is the per-database recovery unit. In v1 it is synchronous and quiesced: suspend the database, write a logical dump to the configured destination, resume. The exporter uses a pinned dump tool or a streaming exporter, with no shell interpolation and no credentials on a command line. Restoring an export into a fresh database is tested and documented as a runbook; an import API is deferred.
+**Export** is the per-database recovery unit. In v1 it is synchronous and reads one consistent snapshot: the dump is a single point in time, and the database stays in use while it is written. Nothing is suspended, so an export cannot undo an operator's suspension and exports can overlap. If the tenant empties, rebuilds or drops a table during the export, the export fails and is run again; it never writes a mix of old and new. The exporter uses a pinned dump tool or a streaming exporter, with no shell interpolation and no credentials on a command line. Restoring an export into a fresh database is tested and documented as a runbook; an import API is deferred.
 
 Runbooks are required for host failure, master-key and credential rotation, orphan clean-up and backup restore.
 
@@ -504,7 +510,7 @@ These numbers are from nearly empty databases with one short run. Not yet measur
    - *Export:* the spike produced no evidence either way. It stays in v1 as specified in §9.
 2. **Safe execution core. Done.** Registry (Ecto and in-memory), authorization context, provisioning with repair, and a `query`/`transaction`/`describe` path with the statement filter, deadlines, cancellation, bounded results and unknown-outcome handling. The isolation suite and the filter fuzz run in the test suite against a real MariaDB. Three open questions from §14 were given working answers so the build could proceed, and remain open for review: the adapter uses `MyXQL.Client` behind one wrapper module with the version pinned; the provisioning credential is configured per host and used only by provisioning and repair, in the same process as the gateway; raw `information_schema` queries are allowed and bounded by the deadline.
 3. **Lifecycle and administration. Done.** Suspend, resume, delete with retention, restore, purge, the reconciler, inventory, inspection, read-only admin SQL, audit and export, with a background worker for purging, size measurement and reconciliation. Choices made while building it, open for review:
-   - *Export* is a streaming exporter inside the library, not a dump tool: no binary to install or pin, no shell, no credentials on a command line. A test loads an export with the stock client and compares every table by checksum. Limits: it reads through a server cursor, so a table larger than the server-wide temporary-space limit cannot be exported; and loading a value larger than half `max_allowed_packet` needs that limit raised.
+   - *Export* (revised after review, see below) is a streaming exporter inside the library, not a dump tool: no binary to install or pin, no shell, no credentials on a command line. A test loads an export with the stock client and compares every table by checksum. Limits: it reads through a server cursor, so a table larger than the server-wide temporary-space limit cannot be exported; and loading a value larger than half `max_allowed_packet` needs that limit raised.
    - *Soft quotas restrict growth* instead of suspending. Suspending, as §7.4 first proposed, leaves a tenant unable to delete data to get back under its limit. A database over its size limit keeps reads, `DELETE`, `TRUNCATE` and `DROP`; statements that can grow it return `:quota_exceeded`. Over the table limit only `CREATE TABLE` is refused. This is enforced by the gateway from the stored measurement, and lifts when a new measurement is under the limit. Size is measured as space in use (allocated less free), which was tested: after deleting 90% of a 63 MB table the figure fell to 2 MB within 5 seconds, while the file stayed at 67 MB until `TRUNCATE`. Suspension and report-only remain as policy options.
    - *Delete confirmation* is the database's external key, not a generated token.
    - *Admin SQL* names databases with `{{placeholder}}` markers mapped to IDs, replaced by physical names before the statement runs.
@@ -512,6 +518,18 @@ These numbers are from nearly empty databases with one short run. Not yet measur
    - *The provisioning account* also needs `SELECT` on `mysql.global_priv` and `mysql.db` (§7.2).
    - *Resume* takes effect on other nodes at once: a node re-reads the registry before refusing a request for a database its cache says is not ready.
    - *Found on the way:* MyXQL raises on geometry values and on `TIME` values beyond one day. A query returning one now fails with `:invalid_sql` and a message saying how to convert it, instead of an internal error.
+   - *Independent review (Gemini, 2026-12-06)* found no way across the isolation boundary, and found real faults around it, now fixed and tested:
+     - the filter accepted backtick-quoted and look-alike function names, `SHOW FULL PROCESSLIST`, `@@variables`, partitioned and system-versioned tables;
+     - a result could take about 100 times its byte limit in gateway memory, because whole batches were decoded before being counted. Rows are now counted packet by packet, and what is held never exceeds the limit by more than one row;
+     - filling and emptying tables hid disk use from the size quota. Allocated space is now limited as well (three times the size limit by default), and `ALTER TABLE … FORCE` stays available to give it back;
+     - export suspended the database, and so could undo an operator's suspension or break a concurrent export. It now reads a consistent snapshot and suspends nothing. It also skipped system-versioned tables and rows of tables with only generated columns without saying so;
+     - resume unlocked the account before recording the change, and a repair acting on a stale record could unlock a suspended database. The record now changes first, accounts are re-created locked when they should be, and after any lock, unlock or repair the record is read again and the host corrected if it changed meanwhile;
+     - `open/3` could not take over a creation that had died, and served stale "suspended" answers on other nodes;
+     - the reference registry compared tenant ids and keys without regard to case on MySQL and MariaDB;
+     - a deadline that fired as a connection completed could report a write as a plain timeout; a failure after a write could be reported as invalid SQL;
+     - admin SQL replaced placeholders inside string literals, did not check parameters, and did not audit databases named directly;
+     - the start-up check did not test the cancellation account.
+   - *Still open from that review:* master-key rotation has no mechanism; the 20 ms added-latency target is unsupported at high parallelism (63 ms at the 95th percentile with 64 tenants connecting at once); the noisy-neighbour test did not use server cursors, so temporary-space exhaustion by several tenants at once is unmeasured; the reconciler does not check per-account statement time or table-level grants.
 4. **Hardening and release.** Fault injection, adversarial and fuzz testing, full capacity benchmark, runbooks, independent review, documentation, example application, Hex packaging.
 
 **After v1:** multiple hosts and placement, idle connection caching, import and cloning, asynchronous export, a PostgreSQL adapter.
@@ -520,7 +538,6 @@ These numbers are from nearly empty databases with one short run. Not yet measur
 
 - Should raw `information_schema` queries be restricted, given that an unscoped one scans the whole host (§7.3)?
 - What retention window should deletion default to (currently 7 days)?
-- An export interrupted by a crash of the calling process leaves the database suspended until an operator resumes it. Is that acceptable, or should the reconciler resume it?
 - Is server-wide status and variable visibility, blocked only by the filter, acceptable to the intended customers?
 - How should the per-node execution budget be set when the number of gateway nodes changes?
 - What are the backup recovery objectives, and how long may deleted data remain in backups?

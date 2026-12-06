@@ -21,21 +21,53 @@ defmodule VirtualDB.Lifecycle do
              %Record{state: :suspended} -> :keep
              record -> wrong_state(record)
            end),
-         :ok <- lock(instance, record) do
+         :ok <- recorded(enforce(instance, id)) do
       {:ok, record}
     end
   end
 
   @spec resume(Instance.t(), String.t()) :: {:ok, Record.t()} | {:error, Error.t()}
   def resume(%Instance{} = instance, id) do
-    with {:ok, %Record{} = record} <- fetch(instance, id),
-         :ok <- if(record.state in [:ready, :suspended], do: :ok, else: wrong_state(record)),
-         :ok <- host(instance.adapter.unlock(instance.host, record.physical_name)) do
-      cas(instance, id, fn
-        %Record{state: :suspended} -> {:update, %{state: :ready, last_error: nil}}
-        %Record{state: :ready} -> :keep
-        record -> wrong_state(record)
-      end)
+    # The record changes first. Unlocking first could leave the account of a
+    # database that is meanwhile being deleted open on the host.
+    with {:ok, record} <-
+           cas(instance, id, fn
+             %Record{state: :suspended} -> {:update, %{state: :ready, last_error: nil}}
+             %Record{state: :ready} -> :keep
+             record -> wrong_state(record)
+           end),
+         :ok <- recorded(enforce(instance, id)) do
+      {:ok, record}
+    end
+  end
+
+  @doc """
+  Makes the account on the host match the record as it is now: unlocked if
+  ready, locked if suspended or awaiting deletion, gone if purged. The record is
+  read again afterwards, and the step repeated if someone changed it meanwhile,
+  so two operations racing each other cannot leave the host on the loser's side.
+  """
+  @spec enforce(Instance.t(), String.t()) :: :ok | {:error, term()}
+  def enforce(%Instance{} = instance, id, attempts \\ 3) do
+    with {:ok, record} <- Instance.registry(instance, :fetch_by_id, [id]) do
+      %{adapter: adapter, host: host} = instance
+
+      result =
+        case record.state do
+          :ready -> adapter.unlock(host, record.physical_name)
+          state when state in [:suspended, :pending_deletion] -> adapter.lock(host, record.physical_name)
+          :deleted -> adapter.drop(host, record.physical_name)
+          # Creation and purging have their own workers.
+          _ -> :ok
+        end
+
+      case Instance.registry(instance, :fetch_by_id, [id]) do
+        {:ok, %Record{generation: generation}} when generation == record.generation -> result
+        _ when attempts > 1 -> enforce(instance, id, attempts - 1)
+        _ -> result
+      end
+    else
+      :error -> :ok
     end
   end
 
@@ -59,7 +91,7 @@ defmodule VirtualDB.Lifecycle do
              record ->
                wrong_state(record)
            end),
-         :ok <- lock(instance, record) do
+         :ok <- recorded(enforce(instance, id)) do
       if retention_ms == 0, do: purge(instance, record), else: {:ok, record}
     end
   end
@@ -159,20 +191,16 @@ defmodule VirtualDB.Lifecycle do
     end
   end
 
-  defp lock(instance, record) do
-    case instance.adapter.lock(instance.host, record.physical_name) do
-      :ok ->
-        :ok
+  defp recorded(:ok), do: :ok
 
-      {:error, _} ->
-        # The registry already refuses requests. The reconciler locks the account when the host is back.
-        {:error,
-         Error.new(
-           :unavailable,
-           "the change is recorded, but the storage host could not be reached to end open sessions"
-         )}
-    end
-  end
+  # The registry already holds the change. The reconciler brings the host in line when it is back.
+  defp recorded({:error, _}),
+    do:
+      {:error,
+       Error.new(
+         :unavailable,
+         "the change is recorded, but the storage host could not be reached to apply it"
+       )}
 
   defp host(:ok), do: :ok
   defp host({:error, _}), do: {:error, Error.new(:unavailable, "the storage host could not be reached")}

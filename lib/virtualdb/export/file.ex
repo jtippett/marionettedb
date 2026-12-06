@@ -15,8 +15,10 @@ defmodule VirtualDB.Export.File do
     partial = final <> ".partial"
 
     with :ok <- File.mkdir_p(dir),
-         {:ok, device} <- File.open(partial, [:write, :exclusive, :binary]),
-         :ok <- File.chmod(partial, 0o600) do
+         # Created empty and made private before anything is written to it.
+         :ok <- File.write(partial, "", [:exclusive]),
+         :ok <- File.chmod(partial, 0o600),
+         {:ok, device} <- File.open(partial, [:append, :binary]) do
       {:ok, %{device: device, partial: partial, final: final}}
     end
   end

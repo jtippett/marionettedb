@@ -35,6 +35,7 @@ if Code.ensure_loaded?(Ecto.Schema) do
         field(:last_error, :string)
         field(:table_count, :integer)
         field(:size_bytes, :integer)
+        field(:allocated_bytes, :integer)
         field(:stats_at, :utc_datetime_usec)
       end
     end
@@ -44,11 +45,16 @@ if Code.ensure_loaded?(Ecto.Schema) do
       use Ecto.Migration
 
       def up do
+        # Tenant ids and keys are compared byte for byte. MySQL and MariaDB compare
+        # text without regard to case unless told otherwise, which would make
+        # "ACME" and "acme" the same tenant.
+        exact = if repo().__adapter__() == Ecto.Adapters.MyXQL, do: [collation: "utf8mb4_bin"], else: []
+
         create table(:virtualdb_databases, primary_key: false) do
           add(:id, :string, size: 32, primary_key: true)
-          add(:tenant_id, :string, null: false)
-          add(:external_key, :string, null: false)
-          add(:live_key, :string)
+          add(:tenant_id, :string, [null: false] ++ exact)
+          add(:external_key, :string, [null: false] ++ exact)
+          add(:live_key, :string, exact)
           add(:host_id, :string, null: false)
           add(:physical_name, :string, size: 64, null: false)
           add(:credential_version, :integer, null: false)
@@ -60,6 +66,7 @@ if Code.ensure_loaded?(Ecto.Schema) do
           add(:last_error, :text)
           add(:table_count, :integer)
           add(:size_bytes, :bigint)
+          add(:allocated_bytes, :bigint)
           add(:stats_at, :utc_datetime_usec)
         end
 
@@ -69,12 +76,13 @@ if Code.ensure_loaded?(Ecto.Schema) do
 
         create(unique_index(:virtualdb_databases, [:physical_name]))
         create(index(:virtualdb_databases, [:state, :purge_after]))
+        create(index(:virtualdb_databases, [:state, :last_access_at]))
       end
 
       def down, do: drop(table(:virtualdb_databases))
     end
 
-    @fields ~w(id tenant_id external_key host_id physical_name credential_version generation created_at last_access_at purge_after last_error table_count size_bytes stats_at)a
+    @fields ~w(id tenant_id external_key host_id physical_name credential_version generation created_at last_access_at purge_after last_error table_count size_bytes allocated_bytes stats_at)a
 
     @impl true
     def fetch(repo, tenant_id, key) do
@@ -105,7 +113,7 @@ if Code.ensure_loaded?(Ecto.Schema) do
     def update(repo, id, generation, changes) do
       set =
         changes
-        |> Map.take(@fields -- [:id, :generation, :table_count, :size_bytes, :stats_at])
+        |> Map.take(@fields -- [:id, :generation, :table_count, :size_bytes, :allocated_bytes, :stats_at])
         |> Map.to_list()
         |> Kernel.++(state_changes(changes))
 
@@ -179,7 +187,7 @@ if Code.ensure_loaded?(Ecto.Schema) do
 
     @impl true
     def put_stats(repo, id, stats) do
-      set = stats |> Map.take([:table_count, :size_bytes, :stats_at]) |> Map.to_list()
+      set = stats |> Map.take([:table_count, :size_bytes, :allocated_bytes, :stats_at]) |> Map.to_list()
       Row |> where([r], r.id == ^id) |> repo.update_all(set: set)
       :ok
     end

@@ -111,6 +111,62 @@ defmodule VirtualDB.ExecutionTest do
       assert :erlang.external_size(rows) <= 200_000
     end
 
+    test "small rows followed by huge ones cannot blow past the limit in memory", %{ctx: ctx, db: db} do
+      {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE wide (id INT PRIMARY KEY, body LONGTEXT)")
+      {:ok, _} = VirtualDB.query(db, ctx, "INSERT INTO wide SELECT seq, 'small' FROM seq_1_to_20")
+
+      for i <- 21..60 do
+        {:ok, _} = VirtualDB.query(db, ctx, "INSERT INTO wide VALUES (?, REPEAT('w', 3000000))", [i])
+      end
+
+      # The work happens in another process, so watch the whole VM's binary memory.
+      parent = self()
+
+      watcher =
+        spawn_link(fn ->
+          Stream.repeatedly(fn ->
+            Process.sleep(2)
+            :erlang.memory(:binary)
+          end)
+          |> Enum.reduce_while(0, fn bytes, peak ->
+            receive do
+              :stop -> {:halt, send(parent, {:peak, max(peak, bytes)})}
+            after
+              0 -> {:cont, max(peak, bytes)}
+            end
+          end)
+        end)
+
+      :erlang.garbage_collect()
+      before = :erlang.memory(:binary)
+
+      assert {:ok, %Result{num_rows: 20, truncated: true}} =
+               VirtualDB.query(db, ctx, "SELECT id, body FROM wide ORDER BY id")
+
+      send(watcher, :stop)
+      assert_receive {:peak, peak}
+      # 40 rows of 3 MB were available. One at a time is fetched, and the first ends the read.
+      assert peak - before < 24_000_000, "binary memory grew by #{div(peak - before, 1_048_576)} MiB"
+    end
+
+    test "a parameter the driver cannot send is refused before anything runs", %{ctx: ctx, db: db} do
+      {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE nums (n DECIMAL(40,0))")
+
+      assert {:error, %Error{category: :invalid_sql, message: message}} =
+               VirtualDB.query(db, ctx, "INSERT INTO nums VALUES (?), (?)", [1, 1_180_591_620_717_411_303_424])
+
+      assert message =~ "parameter 2"
+
+      assert {:error, %Error{category: :invalid_sql, message: message}} =
+               VirtualDB.transaction(db, ctx, [
+                 {"INSERT INTO nums VALUES (1)", []},
+                 {"INSERT INTO nums VALUES (?)", [1_180_591_620_717_411_303_424]}
+               ])
+
+      assert message =~ "rolled back"
+      assert {:ok, %Result{rows: [[0]]}} = VirtualDB.query(db, ctx, "SELECT COUNT(*) FROM nums")
+    end
+
     test "a single value larger than the packet limit never arrives", %{ctx: ctx, db: db} do
       assert {:ok, %Result{rows: [[nil]], warnings: 1}} =
                VirtualDB.query(db, ctx, "SELECT REPEAT('z', 50000000)")

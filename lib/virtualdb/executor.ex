@@ -76,8 +76,16 @@ defmodule VirtualDB.Executor do
       {:deadline, error} ->
         {:error, error}
 
-      :crashed ->
+      :crashed when kind == :read ->
         {:error, Error.new(:internal_error, "the request failed unexpectedly")}
+
+      :crashed ->
+        # Nothing says how far a write got before the failure.
+        {:error,
+         Error.new(
+           :outcome_unknown,
+           "the request failed unexpectedly; the change may or may not have been applied, check before retrying"
+         )}
     end
   end
 
@@ -95,6 +103,17 @@ defmodule VirtualDB.Executor do
 
       {:error, %{error: {:destination, _}}} ->
         {:error, Error.new(:unavailable, "the export destination failed")}
+
+      {:error, %{error: {:unexportable, table, type}}} ->
+        {:error,
+         Error.new(
+           :unsupported_sql,
+           "#{table} is a #{String.downcase(type)}, which an export cannot reproduce; nothing was exported"
+         )}
+
+      # The tenant changed or dropped a table after the export took its snapshot.
+      {:error, %{error: {:engine, code, _}}} when code in [1146, 1412] ->
+        {:error, Error.new(:conflict, "the schema changed while the export ran; run it again")}
 
       {:error, %{error: {:unrenderable, table, _}}} ->
         {:error, Error.new(:internal_error, "table #{table} holds a value the exporter cannot write exactly")}
@@ -150,8 +169,19 @@ defmodule VirtualDB.Executor do
       connection_id == nil ->
         # Login had not completed, so no statement was sent. Killing the task closes its socket.
         case Task.shutdown(task, :brutal_kill) do
-          {:ok, result} -> result
-          _ -> {:deadline, timeout_error()}
+          {:ok, result} ->
+            result
+
+          _ ->
+            # Login may have completed between the check above and the kill. If it
+            # did, a statement may have been sent: end the session and say so.
+            receive do
+              {^tag, id} ->
+                _ = instance.adapter.cancel(instance.host, id, :connection)
+                {:deadline, unknown_or_timeout(kind)}
+            after
+              0 -> {:deadline, timeout_error()}
+            end
         end
 
       true ->
@@ -201,6 +231,14 @@ defmodule VirtualDB.Executor do
       if(mode == :transaction, do: "the transaction was rolled back: ", else: "") <>
         "the result holds a value that cannot be returned as it is (a geometry, or a TIME outside one day); " <>
         "convert it in the query, for example ST_AsText(col) or CAST(col AS CHAR)"
+    )
+  end
+
+  defp classify(%{error: {:bad_param, index}}, mode, _kind, _name) do
+    Error.new(
+      :invalid_sql,
+      if(mode == :transaction, do: "the transaction was rolled back: ", else: "") <>
+        "parameter #{index + 1} cannot be sent: integers must fit in 64 bits and date-times must be in UTC"
     )
   end
 

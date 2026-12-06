@@ -133,6 +133,9 @@ defmodule VirtualDB.Reconciler do
       end
 
     cond do
+      DateTime.compare(record.created_at, started) == :gt ->
+        []
+
       problems != [] ->
         outcome = act(instance, record, &Provisioner.repair(instance, &1))
         Enum.map(problems, &finding(&1, record, outcome))

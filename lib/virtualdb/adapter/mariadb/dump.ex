@@ -8,7 +8,13 @@ defmodule VirtualDB.Adapter.MariaDB.Dump do
   # numbers and temporal values are rendered by the server as text, binary
   # values are written as hex literals, and floats use the shortest text that
   # reads back to the same value. A value this module does not know how to
-  # render fails the export; it is never written approximately.
+  # render fails the export; it is never written approximately. The same goes
+  # for anything that is not a plain table: nothing is ever left out silently.
+  #
+  # The whole dump is read inside one consistent snapshot, so it is a single
+  # point in time without stopping the database. If the tenant changes a
+  # table's definition while the dump runs, the server refuses the read and the
+  # export fails; it is not written from a mix of old and new.
 
   alias VirtualDB.Adapter.MariaDB.Conn
 
@@ -25,6 +31,8 @@ defmodule VirtualDB.Adapter.MariaDB.Dump do
 
   @header """
   -- VirtualDB export. Load into an empty database.
+  -- Binary values are written in hex, twice their size. To load a dump holding
+  -- large values, raise max_allowed_packet on the client and the server.
   SET NAMES utf8mb4;
   SET time_zone = '+00:00';
   SET FOREIGN_KEY_CHECKS = 0;
@@ -39,26 +47,36 @@ defmodule VirtualDB.Adapter.MariaDB.Dump do
     _ = Conn.command(conn, "SET SESSION max_tmp_session_space_usage = 0")
 
     tables_sql =
-      "SELECT table_name FROM information_schema.tables " <>
-        "WHERE table_schema = '#{name}' AND table_type = 'BASE TABLE' ORDER BY table_name"
+      "SELECT table_name, table_type FROM information_schema.tables " <>
+        "WHERE table_schema = '#{name}' ORDER BY table_name"
 
-    with {:ok, %{rows: tables}} <- step(Conn.command(conn, tables_sql), 0),
+    with {:ok, _} <- step(Conn.command(conn, "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"), 0),
+         {:ok, _} <- step(Conn.command(conn, "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"), 0),
+         {:ok, %{rows: listed}} <- step(Conn.command(conn, tables_sql), 0),
+         {:ok, tables} <- plain_tables(listed),
          :ok <- put(write, @header),
-         {:ok, rows} <- tables(conn, name, List.flatten(tables), write, 0),
+         {:ok, {rows, largest}} <- tables(conn, name, tables, write, {0, 0}),
          :ok <- put(write, "SET FOREIGN_KEY_CHECKS = 1;\n") do
-      {:ok, %{tables: length(tables), rows: rows}}
+      {:ok, %{tables: length(tables), rows: rows, max_statement_bytes: largest}}
     end
   end
 
-  defp tables(_conn, _name, [], _write, rows), do: {:ok, rows}
+  defp plain_tables(listed) do
+    case Enum.find(listed, fn [_, type] -> type != "BASE TABLE" end) do
+      nil -> {:ok, Enum.map(listed, &hd/1)}
+      [table, type] -> {:error, %{error: {:unexportable, table, type}, phase: {:statement, 0}}}
+    end
+  end
 
-  defp tables(conn, name, [table | rest], write, rows) do
+  defp tables(_conn, _name, [], _write, totals), do: {:ok, totals}
+
+  defp tables(conn, name, [table | rest], write, {rows, largest}) do
     with {:ok, %{rows: [[_, create | _]]}} <- step(Conn.command(conn, "SHOW CREATE TABLE #{ident(table)}"), 0),
          :ok <- put(write, [create, ";\n\n"]),
          {:ok, columns} <- columns(conn, name, table),
-         {:ok, count} <- data(conn, table, columns, write),
+         {:ok, {count, bytes}} <- data(conn, table, columns, write),
          :ok <- put(write, "\n") do
-      tables(conn, name, rest, write, rows + count)
+      tables(conn, name, rest, write, {rows + count, max(largest, bytes)})
     end
   end
 
@@ -84,17 +102,20 @@ defmodule VirtualDB.Adapter.MariaDB.Dump do
   defp kind(type) when type in @cast_binary, do: :cast_binary
   defp kind(_), do: :text
 
-  defp data(_conn, _table, [], _write), do: {:ok, 0}
-
   defp data(conn, table, columns, write) do
-    select =
-      Enum.map_join(columns, ", ", fn
-        {column, kind} when kind in [:server_raw, :server_quoted] -> "CAST(#{ident(column)} AS CHAR)"
-        {column, :cast_binary} -> "CAST(#{ident(column)} AS BINARY)"
-        {column, _} -> ident(column)
-      end)
+    # A table of generated columns only still has rows; each is written as an empty tuple.
+    {select, kinds} =
+      case columns do
+        [] ->
+          {"1", [:skip]}
 
-    kinds = Enum.map(columns, &elem(&1, 1))
+        _ ->
+          {Enum.map_join(columns, ", ", fn
+             {column, kind} when kind in [:server_raw, :server_quoted] -> "CAST(#{ident(column)} AS CHAR)"
+             {column, :cast_binary} -> "CAST(#{ident(column)} AS BINARY)"
+             {column, _} -> ident(column)
+           end), Enum.map(columns, &elem(&1, 1))}
+      end
 
     prefix = [
       "INSERT INTO ",
@@ -105,18 +126,18 @@ defmodule VirtualDB.Adapter.MariaDB.Dump do
     ]
 
     result =
-      Conn.stream(conn, "SELECT #{select} FROM #{ident(table)}", [], 0, fn rows, count ->
+      Conn.stream(conn, "SELECT #{select} FROM #{ident(table)}", [], {0, 0}, fn rows, {count, largest} ->
         with {:ok, tuples} <- render_rows(rows, kinds),
-             :ok <- write_inserts(write, prefix, tuples) do
-          {:cont, count + length(rows)}
+             {:ok, bytes} <- write_inserts(write, prefix, tuples, largest) do
+          {:cont, {count + length(rows), bytes}}
         else
           {:error, reason} -> {:halt, reason}
         end
       end)
 
     case result do
-      {:ok, count} ->
-        {:ok, count}
+      {:ok, totals} ->
+        {:ok, totals}
 
       {:error, {:halted, %{error: _} = failure}} ->
         {:error, failure}
@@ -144,6 +165,8 @@ defmodule VirtualDB.Adapter.MariaDB.Dump do
 
   defp render_row([], [], acc),
     do: {:ok, IO.iodata_to_binary(["(", acc |> Enum.reverse() |> Enum.intersperse(","), ")"])}
+
+  defp render_row([_], [:skip], []), do: {:ok, "()"}
 
   defp render_row([value | values], [kind | kinds], acc) do
     case literal(value, kind) do
@@ -188,13 +211,15 @@ defmodule VirtualDB.Adapter.MariaDB.Dump do
     [?', escaped, ?']
   end
 
-  defp write_inserts(_write, _prefix, []), do: :ok
+  # Returns the size of the largest statement written so far.
+  defp write_inserts(_write, _prefix, [], largest), do: {:ok, largest}
 
-  defp write_inserts(write, prefix, tuples) do
+  defp write_inserts(write, prefix, tuples, largest) do
     {batch, rest} = take_bytes(tuples, @insert_bytes, [])
+    statement = [prefix, Enum.intersperse(batch, ",\n"), ";\n"]
 
-    with :ok <- put(write, [prefix, Enum.intersperse(batch, ",\n"), ";\n"]) do
-      write_inserts(write, prefix, rest)
+    with :ok <- put(write, statement) do
+      write_inserts(write, prefix, rest, max(largest, IO.iodata_length(statement)))
     end
   end
 

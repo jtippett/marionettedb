@@ -56,6 +56,52 @@ defmodule VirtualDB.LifecycleTest do
     end
   end
 
+  describe "the host is kept in line with the record" do
+    test "open/3 on another node sees a resume straight away", c do
+      {:ok, _} = Admin.suspend(c.admin, c.db.id)
+      # The refused query makes node 2 learn of, and cache, the suspension.
+      assert {:error, %Error{category: :forbidden}} = VirtualDB.query(c.db2, c.ctx2, "SELECT 1")
+      assert {:error, %Error{category: :forbidden}} = VirtualDB.open(c.ctx2, "thread-1")
+      {:ok, _} = Admin.resume(c.admin, c.db.id)
+      # Node 2 has "suspended" cached, well within its time to live.
+      assert {:ok, _} = VirtualDB.open(c.ctx2, "thread-1")
+    end
+
+    test "enforce/2 locks or unlocks to match the record, whatever was done before", c do
+      instance = Instance.fetch!(VDB.Test)
+      :ok = instance.adapter.lock(instance.host, c.name)
+      assert {:error, {:engine, 4151, _}} = direct(VDB.Test, c.db)
+      assert :ok = Lifecycle.enforce(instance, c.db.id)
+      assert {:ok, conn} = direct(VDB.Test, c.db)
+      VirtualDB.Adapter.MariaDB.Conn.close(conn)
+
+      {:ok, _} = Admin.suspend(c.admin, c.db.id)
+      :ok = instance.adapter.unlock(instance.host, c.name)
+      assert :ok = Lifecycle.enforce(instance, c.db.id)
+      assert {:error, {:engine, 4151, _}} = direct(VDB.Test, c.db)
+    end
+
+    test "repairing a suspended database never leaves its account open", c do
+      instance = Instance.fetch!(VDB.Test)
+      {:ok, _} = Admin.suspend(c.admin, c.db.id)
+      root!("DROP USER '#{c.name}'@'%'")
+      assert :ok = VirtualDB.Provisioner.repair(instance, record(VDB.Test, c.db))
+      assert {:error, {:engine, 4151, _}} = direct(VDB.Test, c.db)
+      {:ok, _} = Admin.resume(c.admin, c.db.id)
+      assert {:ok, %{rows: [[1]]}} = VirtualDB.query(c.db, c.ctx, "SELECT COUNT(*) FROM notes")
+    end
+
+    test "a repair that loses a race with a suspension ends up locked", c do
+      instance = Instance.fetch!(VDB.Test)
+      stale = record(VDB.Test, c.db)
+      assert stale.state == :ready
+      {:ok, _} = Admin.suspend(c.admin, c.db.id)
+      # A node acting on what it read before the suspension.
+      assert :ok = VirtualDB.Provisioner.repair(instance, stale)
+      assert {:error, {:engine, 4151, _}} = direct(VDB.Test, c.db)
+    end
+  end
+
   describe "delete, restore and purge" do
     test "deletion needs the right confirmation", c do
       assert {:error, %Error{category: :forbidden}} = Admin.delete(c.admin, c.db.id, confirmation: "wrong")
@@ -218,6 +264,23 @@ defmodule VirtualDB.LifecycleTest do
       assert {:error, [problem]} = VirtualDB.Adapter.MariaDB.check_host(host)
       assert problem =~ "reader account must not"
       assert :ok = VirtualDB.Adapter.MariaDB.check_host(VirtualDB.Host.new(host_opts()))
+    end
+
+    test "a canceller account that cannot stop statements is refused" do
+      wrong =
+        VirtualDB.Host.new(Keyword.put(host_opts(), :canceller, username: "vdb_cancel", password: "nope"))
+
+      assert {:error, [problem]} = VirtualDB.Adapter.MariaDB.check_host(wrong)
+      assert problem =~ "cannot log in as the canceller"
+
+      # An account that can log in but has no right to stop other sessions.
+      weak =
+        VirtualDB.Host.new(
+          Keyword.put(host_opts(), :canceller, username: "vdb_reader", password: "reader-pw")
+        )
+
+      assert {:error, [problem]} = VirtualDB.Adapter.MariaDB.check_host(weak)
+      assert problem =~ "cannot stop statements"
     end
   end
 

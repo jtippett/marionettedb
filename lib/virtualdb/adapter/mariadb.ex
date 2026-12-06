@@ -45,7 +45,8 @@ defmodule VirtualDB.Adapter.MariaDB do
           {"ANSI_QUOTES" in mode or "NO_BACKSLASH_ESCAPES" in mode,
            "sql_mode must not include ANSI_QUOTES or NO_BACKSLASH_ESCAPES"},
           {v["innodb_flush_log_at_trx_commit"] != "1", "innodb_flush_log_at_trx_commit must be 1"},
-          {to_int(v["max_tmp_total_space_usage"]) == 0, "max_tmp_total_space_usage must be set"}
+          {to_int(v["max_tmp_total_space_usage"]) == 0, "max_tmp_total_space_usage must be set"},
+          {v["character_set_server"] != @charset, "character_set_server must be #{@charset}"}
         ]
         |> Enum.filter(&elem(&1, 0))
         |> Enum.map(&elem(&1, 1))
@@ -57,7 +58,7 @@ defmodule VirtualDB.Adapter.MariaDB do
               {:ok, _} -> []
               {:error, _} -> ["the provisioning account needs SELECT on mysql.#{table}"]
             end
-          end) ++ check_reader(host)
+          end) ++ check_reader(host) ++ check_canceller(host, Conn.connection_id(conn))
 
       if problems == [], do: :ok, else: {:error, problems}
     end)
@@ -79,6 +80,25 @@ defmodule VirtualDB.Adapter.MariaDB do
     end
   end
 
+  # Deadlines depend on this account: without it runaway statements keep running.
+  # It is asked to stop the (idle) statement of another account's session, which
+  # only an account with CONNECTION ADMIN may do.
+  defp check_canceller(host, other_connection_id) do
+    case with_service(host, :canceller, &Conn.command(&1, "KILL QUERY #{other_connection_id}")) do
+      {:ok, _} ->
+        []
+
+      {:error, {:engine, code, _}} when code in [1044, 1045, 4151] ->
+        ["cannot log in as the canceller account (error #{code})"]
+
+      {:error, {:engine, code, _}} ->
+        ["the canceller account cannot stop statements (error #{code})"]
+
+      {:error, e} ->
+        ["cannot log in as the canceller account: #{inspect(e)}"]
+    end
+  end
+
   defp to_int(nil), do: 0
   defp to_int(s), do: String.to_integer(s)
 
@@ -89,8 +109,9 @@ defmodule VirtualDB.Adapter.MariaDB do
   random and reserved in the registry first, and the derived secret is the same
   on every attempt.
   """
-  @spec provision(Host.t(), String.t(), String.t(), pos_integer()) :: :ok | {:error, Conn.error()}
-  def provision(%Host{} = host, name, secret, statement_seconds) when is_integer(statement_seconds) do
+  @spec provision(Host.t(), String.t(), String.t(), pos_integer(), boolean()) :: :ok | {:error, Conn.error()}
+  def provision(%Host{} = host, name, secret, statement_seconds, locked? \\ false)
+      when is_integer(statement_seconds) and is_boolean(locked?) do
     check_identity!(name, secret)
 
     with_service(host, :provisioner, fn conn ->
@@ -98,7 +119,8 @@ defmodule VirtualDB.Adapter.MariaDB do
         "CREATE DATABASE IF NOT EXISTS `#{name}` CHARACTER SET #{@charset} COLLATE #{@collation}",
         "ALTER DATABASE `#{name}` CHARACTER SET #{@charset} COLLATE #{@collation}",
         "CREATE OR REPLACE USER #{account(host, name)} IDENTIFIED BY '#{secret}' REQUIRE SSL " <>
-          "WITH MAX_USER_CONNECTIONS 1 MAX_STATEMENT_TIME #{statement_seconds}",
+          "WITH MAX_USER_CONNECTIONS 1 MAX_STATEMENT_TIME #{statement_seconds}" <>
+          if(locked?, do: " ACCOUNT LOCK", else: ""),
         "GRANT #{@grants} ON `#{name}`.* TO #{account(host, name)}"
       ])
     end)
@@ -258,7 +280,14 @@ defmodule VirtualDB.Adapter.MariaDB do
 
   @doc "Approximate table count and size of each named database."
   @spec stats(Host.t(), [String.t()]) ::
-          {:ok, %{String.t() => %{table_count: non_neg_integer(), size_bytes: non_neg_integer()}}}
+          {:ok,
+           %{
+             String.t() => %{
+               table_count: non_neg_integer(),
+               size_bytes: non_neg_integer(),
+               allocated_bytes: non_neg_integer()
+             }
+           }}
           | {:error, Conn.error()}
   def stats(%Host{} = host, names) when is_list(names) do
     Enum.each(names, &check_name!/1)
@@ -266,16 +295,19 @@ defmodule VirtualDB.Adapter.MariaDB do
     # One scoped query per database. A single query over the whole host takes minutes at scale.
     with_service(host, reader_or_provisioner(host), fn conn ->
       Enum.reduce_while(names, {:ok, %{}}, fn name, {:ok, acc} ->
-        # Space in use: allocated pages less the free ones. Deleting rows frees pages
-        # within seconds; the file itself only shrinks on TRUNCATE or DROP.
+        # Two sizes. In use: allocated pages less the free ones; deleting rows lowers it
+        # within seconds. Allocated: roughly the files on disk, which only shrink on
+        # TRUNCATE, DROP or a table rebuild. Both come from statistics that can lag by
+        # tens of seconds after a bulk change.
         sql =
           "SELECT COUNT(*), COALESCE(SUM(GREATEST(CAST(data_length + index_length AS SIGNED) - " <>
-            "CAST(data_free AS SIGNED), 0)), 0) " <>
+            "CAST(data_free AS SIGNED), 0)), 0), COALESCE(SUM(data_length + index_length + data_free), 0) " <>
             "FROM information_schema.tables WHERE table_schema = '#{name}'"
 
         case Conn.command(conn, sql) do
-          {:ok, %{rows: [[count, bytes]]}} ->
-            {:cont, {:ok, Map.put(acc, name, %{table_count: count, size_bytes: integer(bytes)})}}
+          {:ok, %{rows: [[count, bytes, allocated]]}} ->
+            stats = %{table_count: count, size_bytes: integer(bytes), allocated_bytes: integer(allocated)}
+            {:cont, {:ok, Map.put(acc, name, stats)}}
 
           {:error, e} ->
             {:halt, {:error, e}}

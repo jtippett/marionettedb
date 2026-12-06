@@ -48,6 +48,43 @@ defmodule VirtualDBTest do
       assert %{rows: [[1]]} = root!("SELECT COUNT(*) FROM mysql.user WHERE user = '#{name}'")
     end
 
+    test "tenant ids and keys differing only in case are different databases" do
+      base = unique("Tenant")
+      upper = Context.new(VDB.Test, tenant_id: String.upcase(base))
+      lower = Context.new(VDB.Test, tenant_id: String.downcase(base))
+
+      assert {:ok, a} = VirtualDB.open(upper, "Thread", create: true)
+      assert {:ok, b} = VirtualDB.open(lower, "Thread", create: true)
+      assert {:ok, c} = VirtualDB.open(lower, "thread", create: true)
+      assert length(Enum.uniq([a.id, b.id, c.id])) == 3
+      assert {:ok, %{id: id}} = VirtualDB.open(upper, "Thread")
+      assert id == a.id
+      assert {:error, %Error{category: :not_found}} = VirtualDB.open(upper, "thread")
+    end
+
+    test "a creation that died part-way is finished by the next caller" do
+      ctx = Context.new(VDB.Test, tenant_id: unique("tenant"))
+      instance = VirtualDB.Instance.fetch!(VDB.Test)
+
+      # What a worker that crashed after reserving the record leaves behind.
+      stalled = %VirtualDB.Registry.Record{
+        id: Base.encode16(:crypto.strong_rand_bytes(16), case: :lower),
+        tenant_id: ctx.tenant_id,
+        external_key: "stalled",
+        host_id: instance.host.id,
+        physical_name: VirtualDB.Credentials.new_physical_name(),
+        created_at: DateTime.add(DateTime.utc_now(), -60, :second)
+      }
+
+      {:ok, _} = VirtualDB.Instance.registry(instance, :insert, [stalled])
+
+      assert {:error, %Error{category: :unavailable}} = VirtualDB.open(ctx, "stalled")
+      # Still cached as "being created" here; open/3 must look again and take over.
+      assert {:ok, db} = VirtualDB.open(ctx, "stalled", create: true)
+      assert db.id == stalled.id
+      assert {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE t (id INT)")
+    end
+
     test "a context limited to some keys cannot open or create others", %{ctx: ctx} do
       limited = Context.new(VDB.Test, tenant_id: ctx.tenant_id, databases: ["thread-1"], can_create: false)
       assert {:ok, _} = VirtualDB.open(limited, "thread-1")

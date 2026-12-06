@@ -132,6 +132,39 @@ defmodule VirtualDB.AdminTest do
                Admin.query(admin, "SELECT * FROM {{x}}.memories", [], databases: %{"x" => "missing"})
     end
 
+    test "placeholders are only replaced in SQL proper", %{admin: admin, dbs: [a | _]} do
+      sql = "SELECT '{{db}}', `content` AS `{{db}}`, COUNT(*) /* {{db}} */ FROM {{db}}.memories -- {{db}}"
+
+      assert {:ok, %{rows: [["{{db}}", _, 2]], columns: ["{{db}}", "{{db}}", _]}} =
+               Admin.query(admin, sql, [], databases: %{"db" => a.id})
+
+      # A placeholder inside a literal is text, so it needs no database.
+      assert {:ok, %{rows: [["{{other}}"]]}} = Admin.query(admin, "SELECT '{{other}}'")
+    end
+
+    test "parameters are checked, and a database named directly is still audited", %{
+      admin: admin,
+      dbs: [a, b | _]
+    } do
+      assert {:error, %Error{category: :invalid_sql}} =
+               Admin.query(admin, "SELECT content FROM memories WHERE id = ?", [self()], database: a.id)
+
+      name = record(VDB.Test, b).physical_name
+
+      assert {:ok, %{rows: [["only-b"]]}} =
+               Admin.query(admin, "SELECT content FROM #{name}.memories WHERE id = 1", [], database: a.id)
+
+      ids = Enum.join(Enum.sort([a.id, b.id]), ",")
+
+      assert %{rows: [[n]]} =
+               VirtualDB.TestRepo.query!(
+                 "SELECT COUNT(*) FROM virtualdb_audit WHERE action = 'query' AND (database_ids = ? OR database_ids = ?)",
+                 [ids, Enum.join(Enum.reverse(Enum.sort([a.id, b.id])), ",")]
+               )
+
+      assert n >= 2
+    end
+
     test "cannot modify anything", %{admin: admin, dbs: [a | _], ctx: ctx} do
       for sql <- [
             "DELETE FROM {{a}}.memories",

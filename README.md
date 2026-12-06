@@ -54,7 +54,7 @@ Every call returns `{:ok, value}` or `{:error, %VirtualDB.Error{category: ..., m
 - **Lifecycle.** Suspend, resume, delete with a retention period, restore, and purge. Suspension locks the account and kills its sessions on the server, so it takes effect on every gateway node at once.
 - **Administration.** An inventory of every database, schema inspection, read-only SQL that can join across tenant databases, and size measurement in bounded background batches.
 - **Audit.** Every privileged read and lifecycle operation is recorded before and after it happens; if the record cannot be written, the action is refused.
-- **Export.** A streaming logical dump of one database to a configured destination, taken while the database is suspended.
+- **Export.** A streaming logical dump of one database to a configured destination, read from one consistent snapshot while the database stays in use.
 - **Reconciler.** Finishes interrupted creations and purges, resets drifted grants, lock state and character sets, reports orphans, and rolls back stray XA transactions.
 
 ## Administration
@@ -94,7 +94,7 @@ admin = VirtualDB.Admin.Context.new(MyApp.VDB,
 
 **Background work.** Each instance runs a worker that purges expired deletions and measures sizes every `maintenance_interval_ms` (60 seconds) and reconciles every `reconcile_interval_ms` (10 minutes). Set either to `nil` to turn it off. Every node may run one.
 
-**Quotas are soft.** A database measured over `max_database_bytes` is restricted: reads, `DELETE`, `TRUNCATE` and `DROP` keep working, and statements that add or rewrite data or schema return `:quota_exceeded` with a message telling the agent how to free space. Over `max_tables`, only `CREATE TABLE` is refused. The restriction lifts by itself once a measurement shows the database back under its limit; a refused statement triggers a fresh measurement, at most every 2 seconds. Size means space in use (allocated less free), so deleting rows counts within a few seconds, although the file on disk only shrinks on `TRUNCATE` or `DROP`. A tenant can overshoot between background measurements, and other nodes pick up a new measurement within the registry cache time (5 seconds). `quota_action` can also be `:suspend` or `:report`.
+**Quotas are soft.** A database measured over `max_database_bytes` is restricted: reads, `DELETE`, `TRUNCATE` and `DROP` keep working, and statements that add or rewrite data or schema return `:quota_exceeded` with a message telling the agent how to free space. Over `max_tables`, only `CREATE TABLE` is refused. The restriction lifts by itself once a measurement shows the database back under its limit; a refused statement triggers a fresh measurement, at most every 2 seconds. Size means space in use (allocated less free), so deleting rows counts within a few seconds, although the file on disk only shrinks on `TRUNCATE`, `DROP` or a rebuild. The files themselves are limited by `max_allocated_bytes` (three times `max_database_bytes` unless set): over it, the message tells the agent to `TRUNCATE`, `DROP` or run `ALTER TABLE <name> FORCE`, which stays allowed. Both figures come from server statistics that can lag a bulk change by tens of seconds. A tenant can overshoot between background measurements, and other nodes pick up a new measurement within the registry cache time (5 seconds). `quota_action` can also be `:suspend` or `:report`.
 
 **Restoring an export.** The dump names no database. Load it into an empty one with the stock client:
 
@@ -102,7 +102,7 @@ admin = VirtualDB.Admin.Context.new(MyApp.VDB,
 mariadb -h db-a.internal -u root -p --max-allowed-packet=64M new_database < export.sql
 ```
 
-A value larger than half the server's `max_allowed_packet` needs that limit raised for the load, because binary values are written as hex. An export reads each table through a server cursor, so a table larger than the server-wide temporary-space limit cannot be exported.
+Binary values are written as hex, twice their size. The export result includes `max_statement_bytes`, the largest statement in the dump: `max_allowed_packet` must be at least that on both the client and the target server. The export never suspends the database; if the tenant empties, rebuilds or drops a table while it runs, it fails with `:conflict` and can be run again. An export reads each table through a server cursor, so a table larger than the server-wide temporary-space limit cannot be exported.
 
 ## Storage host requirements
 

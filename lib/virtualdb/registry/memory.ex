@@ -114,7 +114,12 @@ defmodule VirtualDB.Registry.Memory do
   def put_stats(agent, id, stats) do
     Agent.update(agent, fn recs ->
       if Map.has_key?(recs, id),
-        do: Map.update!(recs, id, &struct!(&1, Map.take(stats, [:table_count, :size_bytes, :stats_at]))),
+        do:
+          Map.update!(
+            recs,
+            id,
+            &struct!(&1, Map.take(stats, [:table_count, :size_bytes, :allocated_bytes, :stats_at]))
+          ),
         else: recs
     end)
   end

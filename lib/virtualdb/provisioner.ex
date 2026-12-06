@@ -36,17 +36,25 @@ defmodule VirtualDB.Provisioner do
     end
   end
 
+  @doc "Waits for a creation already under way, taking it over if it has stalled."
+  @spec wait(Instance.t(), String.t(), String.t()) :: {:ok, Record.t()} | {:error, Error.t()}
+  def wait(%Instance{} = instance, tenant_id, key),
+    do: await(instance, tenant_id, key, System.monotonic_time(:millisecond) + @wait_ms)
+
   @doc """
   Restores the physical database and account of a record to what was
   provisioned. Used when a tenant has dropped its own database or changed its
-  own password, and by the reconciler. Re-creating the account unlocks it, so a
-  record that should be locked is locked again afterwards.
+  own password, and by the reconciler.
+
+  The account is re-created locked unless the record is ready, and afterwards
+  the record is read again: if it changed meanwhile (suspended, deleted or
+  purged by someone else), the host is brought in line with what it says now.
   """
   @spec repair(Instance.t(), Record.t()) :: :ok | {:error, Error.t()}
   def repair(%Instance{} = instance, %Record{state: state} = record)
       when state in [:ready, :suspended, :pending_deletion] do
-    with :ok <- provision(instance, record),
-         :ok <- if(state == :ready, do: :ok, else: instance.adapter.lock(instance.host, record.physical_name)) do
+    with :ok <- provision(instance, record, state != :ready),
+         :ok <- VirtualDB.Lifecycle.enforce(instance, record.id) do
       :telemetry.execute([:virtualdb, :repair], %{count: 1}, %{instance: instance.name})
       :ok
     else
@@ -62,7 +70,7 @@ defmodule VirtualDB.Provisioner do
   defp build(instance, record) do
     started = System.monotonic_time()
 
-    with :ok <- provision(instance, record),
+    with :ok <- provision(instance, record, false),
          :ok <-
            instance.adapter.verify(instance.host, record.physical_name, Instance.secret(instance, record)),
          {:ok, ready} <-
@@ -91,7 +99,7 @@ defmodule VirtualDB.Provisioner do
     end
   end
 
-  defp provision(instance, record) do
+  defp provision(instance, record, locked?) do
     policy = instance.policy
     seconds = div(max(policy.query_timeout_ms, policy.transaction_timeout_ms), 1000) + 5
 
@@ -99,7 +107,8 @@ defmodule VirtualDB.Provisioner do
       instance.host,
       record.physical_name,
       Instance.secret(instance, record),
-      seconds
+      seconds,
+      locked?
     )
   end
 

@@ -39,8 +39,9 @@ defmodule VirtualDB.QuotaTest do
           {"CREATE TABLE t (id INT)", :new_table},
           {"CREATE OR REPLACE TABLE t (id INT)", :new_table},
           {"CREATE UNIQUE INDEX i ON t (a)", :schema},
-          {"ALTER TABLE t ADD COLUMN c TEXT", :schema},
-          {"RENAME TABLE a TO b", :schema}
+          {"ALTER TABLE t ADD COLUMN c TEXT", :alter},
+          {"ALTER TABLE t FORCE", :alter},
+          {"RENAME TABLE a TO b", :none}
         ] do
       assert Filter.growth(sql) == expected, sql
     end
@@ -93,6 +94,43 @@ defmodule VirtualDB.QuotaTest do
 
     assert {:ok, %{over_quota: [], restricted: false}} = Admin.get(c.admin, c.db.id)
     assert {:ok, _} = VirtualDB.query(c.db, c.ctx, "UPDATE logs SET body = 'y' WHERE id = 1")
+  end
+
+  test "space that DELETE frees but the files keep is limited too", c do
+    # Fill a table and empty it, three times over: almost nothing is in use,
+    # but the files stay as large as they ever were.
+    for t <- ~w(a b c) do
+      {:ok, _} = VirtualDB.query(c.db, c.ctx, "CREATE TABLE #{t} (id INT PRIMARY KEY, body VARCHAR(600))")
+
+      {:ok, _} =
+        VirtualDB.query(c.db, c.ctx, "INSERT INTO #{t} SELECT seq, REPEAT('x', 500) FROM seq_1_to_12000")
+
+      {:ok, _} = VirtualDB.query(c.db, c.ctx, "DELETE FROM #{t}")
+    end
+
+    wait_until(fn ->
+      match?(
+        {:ok, %{size_bytes: used, allocated_bytes: held}} when used < 1_048_576 and held > 16 * 1_048_576,
+        Admin.stats(c.admin, c.db.id)
+      ) and match?({:ok, %{over_quota: [:allocated]}}, Admin.get(c.admin, c.db.id))
+    end)
+
+    Process.sleep(250)
+
+    assert {:error, %Error{category: :quota_exceeded, message: message}} =
+             VirtualDB.query(c.db, c.ctx, "INSERT INTO a VALUES (1, 'more')")
+
+    assert message =~ "file space limit" and message =~ "ALTER TABLE <name> FORCE"
+    assert {:ok, _} = VirtualDB.query(c.db, c.ctx, "SELECT COUNT(*) FROM a")
+
+    # Rebuilding the tables gives the space back, and writes return by themselves.
+    for t <- ~w(a b c), do: assert({:ok, _} = VirtualDB.query(c.db, c.ctx, "ALTER TABLE #{t} FORCE"))
+
+    wait_until(fn ->
+      match?({:ok, _}, VirtualDB.query(c.db, c.ctx, "INSERT INTO a VALUES (1, 'room again')"))
+    end)
+
+    assert {:ok, %{over_quota: []}} = Admin.get(c.admin, c.db.id)
   end
 
   test "a database over its table limit refuses new tables only", c do

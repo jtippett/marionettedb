@@ -2,9 +2,13 @@ defmodule VirtualDB.Export do
   @moduledoc """
   Writes one database to a destination as a logical SQL dump.
 
-  The export is synchronous and quiesced: the database is suspended for the
-  duration, so the dump is a consistent point in time, and resumed afterwards
-  if it was running before.
+  The export is synchronous and reads one consistent snapshot, so the dump is a
+  single point in time while the database stays in use. Nothing is suspended,
+  so an export cannot undo an operator's suspension, and several can run at
+  once. If the tenant changes a table's definition during the export, the
+  export fails with `:conflict` and can simply be run again. The result reports
+  `:max_statement_bytes`, the size of the largest statement in the dump, which
+  is what `max_allowed_packet` must allow when loading it.
 
   Destinations are named in the instance configuration and chosen by name, so a
   caller never supplies a path:
@@ -29,21 +33,17 @@ defmodule VirtualDB.Export do
   def run(%Instance{} = instance, id, destination) do
     with {:ok, {module, opts}} <- destination(instance, destination),
          :ok <- reader(instance),
-         {:ok, %Record{state: before} = record} <- Lifecycle.fetch(instance, id),
-         :ok <- exportable(record),
-         {:ok, _} <- Lifecycle.suspend(instance, id, "suspended while an export runs") do
-      try do
-        write(instance, record, module, opts)
-      after
-        if before == :ready, do: Lifecycle.resume(instance, id)
-      end
+         {:ok, %Record{} = record} <- Lifecycle.fetch(instance, id),
+         :ok <- exportable(record) do
+      write(instance, record, module, opts)
     end
   end
 
   defp write(instance, record, module, opts) do
     stamp = DateTime.utc_now() |> Calendar.strftime("%Y%m%dT%H%M%SZ")
+    unique = Base.encode16(:crypto.strong_rand_bytes(3), case: :lower)
 
-    case module.open(opts, "#{record.id}-#{stamp}.sql") do
+    case module.open(opts, "#{record.id}-#{stamp}-#{unique}.sql") do
       {:ok, sink} ->
         limits = %{
           timeout_ms: instance.policy.export_timeout_ms,

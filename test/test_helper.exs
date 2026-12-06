@@ -56,7 +56,7 @@ File.rm_rf!(TestSupport.export_dir())
     registry: {VirtualDB.Registry.Memory, quota_registry},
     host: TestSupport.host_opts(),
     master_key: TestSupport.master_key(),
-    policy: [max_database_bytes: 2 * 1_048_576, max_tables: 3],
+    policy: [max_database_bytes: 2 * 1_048_576, max_allocated_bytes: 16 * 1_048_576, max_tables: 3],
     registry_ttl_ms: 200,
     maintenance_interval_ms: nil
   )

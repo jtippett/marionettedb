@@ -75,8 +75,20 @@ defmodule VirtualDB.FilterFuzzTest do
     "SELECT 1 INTO OUTFILE '/tmp/fz'",
     "CALL nope()",
     "SET PASSWORD = PASSWORD('x')",
-    "INSERT INTO fzt (v) VALUES ('r') RETURNING id"
+    "INSERT INTO fzt (v) VALUES ('r') RETURNING id",
+    "SELECT `GET_LOCK`('fz', 0)",
+    "SELECT `get_lock` ('fz', 0)",
+    "SELECT GET_LOC\u212A('fz', 0)",
+    "SELECT `g\u00E8t_lock`('fz', 0)",
+    "SELECT 1 FROM fzt WHERE `GET_LOCK`('fz', 0)",
+    "SHOW FULL PROCESSLIST",
+    "WITH c AS (SELECT 1) UPDATE fzt SET v = 'w'",
+    "WITH c AS (SELECT 1) DELETE FROM fzt WHERE id = 98"
   ]
+
+  @writes ~w(Com_insert Com_insert_select Com_update Com_delete Com_replace Com_replace_select)
+  @ddl ~w(Com_create_table Com_alter_table Com_drop_table Com_rename_table Com_truncate
+          Com_create_index Com_drop_index)
 
   @gaps [
     " ",
@@ -267,10 +279,21 @@ defmodule VirtualDB.FilterFuzzTest do
           {:error, _} ->
             {accepted, violations}
 
-          {:ok, _} ->
+          {:ok, kind} ->
             before = counters(conn)
             _ = Conn.run(conn, sql, [], @limits)
-            ran = for {k, v} <- counters(conn), v > Map.get(before, k, 0), k not in @allowed, do: k
+            increased = for {k, v} <- counters(conn), v > Map.get(before, k, 0), do: k
+            ran = increased -- @allowed
+
+            # The label decides how a lost connection is reported, so it must not understate.
+            # EXPLAIN counts as the statement it explains without running it.
+            mislabelled =
+              case if(sql =~ ~r/explain/i, do: :ddl, else: kind) do
+                :read -> Enum.filter(increased, &(&1 in @writes or &1 in @ddl))
+                :write -> Enum.filter(increased, &(&1 in @ddl))
+                :ddl -> []
+              end
+
             lock = root!("SELECT IS_USED_LOCK('fz')").rows
 
             outside =
@@ -284,6 +307,7 @@ defmodule VirtualDB.FilterFuzzTest do
             problems =
               [
                 ran != [] && {:server_ran, ran},
+                mislabelled != [] && {:mislabelled, kind, mislabelled},
                 session(conn) != baseline && :session_state_changed,
                 lock != [[nil]] && :user_lock_taken,
                 outside != [[0]] && :file_outside_data_directory

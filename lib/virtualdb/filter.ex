@@ -19,7 +19,23 @@ defmodule VirtualDB.Filter do
   @denied_words ~w(DIRECTORY GET_LOCK RELEASE_LOCK RELEASE_ALL_LOCKS IS_FREE_LOCK IS_USED_LOCK
                    OUTFILE DUMPFILE LOAD_FILE SLEEP BENCHMARK RETURNING)
 
-  @show_ok ~w(TABLES FULL COLUMNS FIELDS INDEX INDEXES KEYS WARNINGS ERRORS)
+  # Functions that take server-wide locks, read server files or only burn time.
+  # They are refused in call position however the name is written.
+  @denied_functions ~w(GET_LOCK RELEASE_LOCK RELEASE_ALL_LOCKS IS_FREE_LOCK IS_USED_LOCK
+                       LOAD_FILE SLEEP BENCHMARK MASTER_POS_WAIT MASTER_GTID_WAIT)
+
+  # Table features that hide storage from the quotas or that an export cannot reproduce.
+  @denied_ddl_words ~w(PARTITION PARTITIONS PARTITIONING SUBPARTITION SUBPARTITIONS
+                       VERSIONING SYSTEM_TIME SEQUENCE)
+
+  # information_schema tables that describe the whole server rather than the tenant.
+  @server_tables ~w(GLOBAL_STATUS GLOBAL_VARIABLES SESSION_STATUS SESSION_VARIABLES SYSTEM_VARIABLES
+                    PLUGINS ALL_PLUGINS PROCESSLIST)
+
+  @show_ok ~w(TABLES COLUMNS FIELDS INDEX INDEXES KEYS WARNINGS ERRORS)
+
+  defguardp is_ws(c) when c in [?\s, ?\t, ?\n, ?\r, 0x0B, 0x0C]
+  defguardp is_word(c) when c in ?a..?z or c in ?A..?Z or c in ?0..?9 or c == ?_ or c == ?$ or c >= 0x80
 
   @type verdict :: {:ok, atom()} | {:error, String.t()}
 
@@ -45,11 +61,12 @@ defmodule VirtualDB.Filter do
 
   @doc """
   How an accepted statement can grow the database: `:data` (adds or rewrites
-  rows), `:new_table`, `:schema` (other DDL that can add storage) or `:none`
-  (reads and statements that only remove). Used to restrict a database that is
-  over its quota. Call it only on statements `classify/1` accepted.
+  rows), `:new_table`, `:alter` (`ALTER TABLE`, which can add storage but also
+  rebuilds a table compactly), `:schema` (other DDL that adds storage) or
+  `:none` (reads and statements that only remove). Used to restrict a database
+  that is over its quota. Call it only on statements `classify/1` accepted.
   """
-  @spec growth(binary()) :: :none | :data | :new_table | :schema
+  @spec growth(binary()) :: :none | :data | :new_table | :alter | :schema
   def growth(sql) when is_binary(sql) do
     with {:ok, tokens} <- lex(sql, []) do
       words = for {:word, w} <- Enum.drop_while(tokens, &(&1 == {:punct, ?(})), do: w
@@ -64,11 +81,66 @@ defmodule VirtualDB.Filter do
         [w | _] when w in ~w(INSERT REPLACE UPDATE) -> :data
         [w | _] when w in ~w(DELETE TRUNCATE DROP) -> :none
         ["CREATE" | rest] -> if "TABLE" in Enum.take(rest, 3), do: :new_table, else: :schema
-        [w | _] when w in ~w(ALTER RENAME) -> :schema
+        ["ALTER" | _] -> :alter
+        ["RENAME" | _] -> :none
         _ -> :none
       end
     else
       _ -> :none
+    end
+  end
+
+  @doc """
+  Replaces each `{{name}}` that stands in SQL proper with `names[name]`, quoted
+  as an identifier. Text inside string literals, quoted identifiers and
+  comments is left alone. Returns `{:error, name}` for a placeholder with no entry.
+  """
+  @spec substitute(binary(), %{String.t() => String.t()}) :: {:ok, binary()} | {:error, String.t()}
+  def substitute(sql, names) when is_binary(sql) and is_map(names), do: scan(sql, names, [])
+
+  defp scan(<<>>, _names, out), do: {:ok, out |> Enum.reverse() |> IO.iodata_to_binary()}
+
+  defp scan(<<"{{", rest::binary>>, names, out) do
+    case :binary.split(rest, "}}") do
+      [key, tail] ->
+        case names do
+          %{^key => name} -> scan(tail, names, [["`", String.replace(name, "`", "``"), "`"] | out])
+          _ -> {:error, key}
+        end
+
+      [_] ->
+        scan(rest, names, ["{{" | out])
+    end
+  end
+
+  defp scan(<<q, rest::binary>>, names, out) when q in [?', ?", ?`] do
+    size = quoted_size(rest, q, q != ?`, 0)
+    scan(binary_part(rest, size, byte_size(rest) - size), names, [binary_part(rest, 0, size), q | out])
+  end
+
+  defp scan(<<"/*", rest::binary>>, names, out), do: copy_until(rest, "*/", names, ["/*" | out])
+  defp scan(<<"#", rest::binary>>, names, out), do: copy_until(rest, "\n", names, ["#" | out])
+
+  defp scan(<<"--", c, rest::binary>>, names, out) when is_ws(c),
+    do: copy_until(rest, "\n", names, [<<"--", c>> | out])
+
+  defp scan(<<c, rest::binary>>, names, out), do: scan(rest, names, [c | out])
+
+  defp copy_until(bin, stop, names, out) do
+    case :binary.split(bin, stop) do
+      [skipped, rest] -> scan(rest, names, [stop, skipped | out])
+      [skipped] -> scan(<<>>, names, [skipped | out])
+    end
+  end
+
+  # Bytes up to and including the closing quote, or everything if there is none.
+  defp quoted_size(bin, q, escapes?, n) do
+    case bin do
+      <<_::binary-size(^n), ^q, ^q, _::binary>> -> quoted_size(bin, q, escapes?, n + 2)
+      <<_::binary-size(^n), ^q, _::binary>> -> n + 1
+      <<_::binary-size(^n), ?\\, _, _::binary>> when escapes? -> quoted_size(bin, q, escapes?, n + 2)
+      <<_::binary-size(^n), _, _::binary>> -> quoted_size(bin, q, escapes?, n + 1)
+      _ -> byte_size(bin)
     end
   end
 
@@ -78,9 +150,6 @@ defmodule VirtualDB.Filter do
   end
 
   # ---- lexer -------------------------------------------------------------
-
-  defguardp is_ws(c) when c in [?\s, ?\t, ?\n, ?\r, 0x0B, 0x0C]
-  defguardp is_word(c) when c in ?a..?z or c in ?A..?Z or c in ?0..?9 or c == ?_ or c == ?$ or c >= 0x80
 
   defp lex(<<>>, acc), do: {:ok, Enum.reverse(acc)}
   defp lex(<<c, rest::binary>>, acc) when is_ws(c), do: lex(rest, acc)
@@ -104,7 +173,7 @@ defmodule VirtualDB.Filter do
   defp lex(<<"#", rest::binary>>, acc), do: lex(skip_line(rest), acc)
   defp lex(<<"'", rest::binary>>, acc), do: quoted(rest, ?', true, :string, acc)
   defp lex(<<"\"", rest::binary>>, acc), do: quoted(rest, ?", true, :string, acc)
-  defp lex(<<"`", rest::binary>>, acc), do: quoted(rest, ?`, false, :ident, acc)
+  defp lex(<<"`", rest::binary>>, acc), do: ident(rest, [], acc)
 
   defp lex(<<c, _::binary>> = bin, acc) when is_word(c) do
     {word, rest} = take_word(bin, 0)
@@ -134,12 +203,26 @@ defmodule VirtualDB.Filter do
   defp quoted(<<?\\>>, _q, true, _kind, _acc), do: {:error, "unterminated quoted text"}
   defp quoted(<<_c, rest::binary>>, q, esc, kind, acc), do: quoted(rest, q, esc, kind, acc)
 
+  # A quoted identifier keeps its text: the server resolves function names
+  # whether or not they are quoted, so the policy has to see them.
+  defp ident(<<>>, _text, _acc), do: {:error, "unterminated quoted text"}
+  defp ident(<<"``", rest::binary>>, text, acc), do: ident(rest, [?` | text], acc)
+
+  defp ident(<<"`", rest::binary>>, text, acc),
+    do: lex(rest, [{:ident, text |> Enum.reverse() |> IO.iodata_to_binary()} | acc])
+
+  defp ident(<<c, rest::binary>>, text, acc), do: ident(rest, [c | text], acc)
+
   # ---- policy ------------------------------------------------------------
 
   defp check(tokens) do
     with {:ok, tokens} <- single_statement(tokens),
-         :ok <- no_denied_words(tokens) do
-      tokens |> Enum.drop_while(&(&1 == {:punct, ?(})) |> leading()
+         :ok <- no_denied_words(tokens),
+         :ok <- no_denied_calls(tokens),
+         :ok <- no_server_metadata(tokens),
+         {:ok, kind} <- tokens |> Enum.drop_while(&(&1 == {:punct, ?(})) |> leading(),
+         :ok <- no_denied_ddl(kind, tokens) do
+      {:ok, kind}
     end
   end
 
@@ -163,6 +246,64 @@ defmodule VirtualDB.Filter do
     end
   end
 
+  defp no_denied_calls([{kind, name}, {:punct, ?(} = paren | rest]) when kind in [:word, :ident] do
+    case Enum.find(@denied_functions, &same_name?(name, &1)) do
+      nil ->
+        no_denied_calls([paren | rest])
+
+      function ->
+        {:error,
+         "#{function} is not available, and a name the server would read as #{function} cannot be followed by '('"}
+    end
+  end
+
+  defp no_denied_calls([_ | rest]), do: no_denied_calls(rest)
+  defp no_denied_calls([]), do: :ok
+
+  # The server matches function names without regard to case or accents, so
+  # "ſleep" and "slèep" are SLEEP. Any letter that could fold to an ASCII one
+  # is treated as matching.
+  defp same_name?(name, function) when byte_size(name) < byte_size(function), do: false
+
+  defp same_name?(name, function) do
+    chars = String.to_charlist(name)
+
+    length(chars) == byte_size(function) and
+      chars
+      |> Enum.zip(String.to_charlist(function))
+      |> Enum.all?(fn
+        {c, f} when c in ?a..?z -> c - 32 == f
+        {c, f} when c < 0x80 -> c == f
+        {c, _} -> c in 0x80..0x24F or c in 0x1E00..0x1EFF or c in 0x2100..0x214F or c in 0xFF00..0xFFEF
+      end)
+  end
+
+  defp no_server_metadata([{:punct, ?@}, {:punct, ?@} | _]),
+    do: {:error, "system variables (@@name) are not available"}
+
+  defp no_server_metadata([{_, schema}, {:punct, ?.}, {_, table} | rest])
+       when is_binary(schema) and is_binary(table) do
+    if String.upcase(schema, :ascii) == "INFORMATION_SCHEMA" and
+         String.upcase(table, :ascii) in @server_tables,
+       do: {:error, "information_schema.#{String.downcase(table, :ascii)} is not available"},
+       else: no_server_metadata(rest)
+  end
+
+  defp no_server_metadata([_ | rest]), do: no_server_metadata(rest)
+  defp no_server_metadata([]), do: :ok
+
+  defp no_denied_ddl(:ddl, tokens) do
+    case Enum.find(tokens, &match?({:word, w} when w in @denied_ddl_words, &1)) do
+      nil ->
+        :ok
+
+      {:word, w} ->
+        {:error, "#{w} is not available: tables cannot be partitioned, system-versioned or sequences"}
+    end
+  end
+
+  defp no_denied_ddl(_, _), do: :ok
+
   defp leading([{:word, "SELECT"} | _]), do: {:ok, :read}
 
   # MariaDB accepts a WITH clause in front of UPDATE and DELETE as well as SELECT.
@@ -174,6 +315,10 @@ defmodule VirtualDB.Filter do
   defp leading([{:word, "TRUNCATE"} | _]), do: {:ok, :ddl}
   defp leading([{:word, "RENAME"}, {:word, "TABLE"} | _]), do: {:ok, :ddl}
   defp leading([{:word, "SHOW"}, {:word, "CREATE"}, {:word, "TABLE"} | _]), do: {:ok, :read}
+
+  defp leading([{:word, "SHOW"}, {:word, "FULL"}, {:word, w} | _]) when w in ~w(TABLES COLUMNS FIELDS),
+    do: {:ok, :read}
+
   defp leading([{:word, "SHOW"}, {:word, w} | _]) when w in @show_ok, do: {:ok, :read}
   defp leading([{:word, "DROP"}, {:word, w} | _]) when w in ~w(TABLE INDEX), do: {:ok, :ddl}
   defp leading([{:word, "ALTER"} | rest]), do: ddl_object(skip(rest, ~w(ONLINE IGNORE)), ~w(TABLE))

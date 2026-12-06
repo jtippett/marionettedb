@@ -23,6 +23,7 @@ defmodule VirtualDB.Registry do
       :last_error,
       :table_count,
       :size_bytes,
+      :allocated_bytes,
       :stats_at,
       credential_version: 1,
       state: :provisioning,
@@ -73,6 +74,6 @@ defmodule VirtualDB.Registry do
   """
   @callback stats_candidates(handle, limit :: pos_integer()) :: [Record.t()]
 
-  @doc "Stores a size measurement (`:table_count`, `:size_bytes`, `:stats_at`). Does not change the generation."
+  @doc "Stores a size measurement (`:table_count`, `:size_bytes`, `:allocated_bytes`, `:stats_at`). Does not change the generation."
   @callback put_stats(handle, id :: String.t(), map()) :: :ok
 end
