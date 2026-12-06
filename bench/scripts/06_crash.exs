@@ -3,14 +3,14 @@ import Bench
 start()
 writers = tenants(64, 200)
 table = "crash_#{System.os_time(:second)}"
-for {ctx, db} <- writers, do: {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE #{table} (id BIGINT PRIMARY KEY)")
+for {ctx, db} <- writers, do: {:ok, _} = MarionetteDB.query(db, ctx, "CREATE TABLE #{table} (id BIGINT PRIMARY KEY)")
 seq = :counters.new(1, [])
 log = :ets.new(:log, [:public, :bag])
 
 write = fn {ctx, db} ->
   :counters.add(seq, 1, 1)
   id = :counters.get(seq, 1)
-  result = VirtualDB.query(db, ctx, "INSERT INTO #{table} VALUES (?)", [id])
+  result = MarionetteDB.query(db, ctx, "INSERT INTO #{table} VALUES (?)", [id])
   :ets.insert(log, {db.id, id, outcome(result), System.monotonic_time(:millisecond)})
   result
 end
@@ -37,8 +37,8 @@ line("from the kill to the first success after it:", "#{first_ok_after - killed}
 section("Verification")
 present =
   for {ctx, db} <- writers, into: %{} do
-    {:ok, %{rows: [[n]]}} = VirtualDB.query(db, ctx, "SELECT COUNT(*) FROM #{table}")
-    {:ok, %{rows: ids}} = VirtualDB.query(db, ctx, "SELECT id FROM #{table} WHERE id > ? ORDER BY id DESC LIMIT 1000", [0])
+    {:ok, %{rows: [[n]]}} = MarionetteDB.query(db, ctx, "SELECT COUNT(*) FROM #{table}")
+    {:ok, %{rows: ids}} = MarionetteDB.query(db, ctx, "SELECT id FROM #{table} WHERE id > ? ORDER BY id DESC LIMIT 1000", [0])
     {db.id, {n, MapSet.new(List.flatten(ids))}}
   end
 
@@ -60,4 +60,4 @@ line("acknowledged inserts:", "#{length(acked)}")
 line("acknowledged inserts missing afterwards:", "#{lost}")
 line("reported as outcome unknown:", "#{length(unknown)}, of which #{extra} were in fact applied")
 line("refused during the outage:", inspect(refused))
-for {ctx, db} <- writers, do: VirtualDB.query(db, ctx, "DROP TABLE #{table}")
+for {ctx, db} <- writers, do: MarionetteDB.query(db, ctx, "DROP TABLE #{table}")

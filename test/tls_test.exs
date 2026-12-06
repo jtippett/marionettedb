@@ -1,9 +1,9 @@
-defmodule VirtualDB.TLSTest do
+defmodule MarionetteDB.TLSTest do
   use ExUnit.Case, async: true
 
-  import VirtualDB.TestSupport
-  alias VirtualDB.Adapter.MariaDB.Conn
-  alias VirtualDB.Host
+  import MarionetteDB.TestSupport
+  alias MarionetteDB.Adapter.MariaDB.Conn
+  alias MarionetteDB.Host
 
   defp connect(overrides) do
     host = Host.new(Keyword.merge(host_opts(), overrides))

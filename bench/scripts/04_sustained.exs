@@ -8,25 +8,25 @@ all = tenants(active, 100)
 work = fn {ctx, db} ->
   case :rand.uniform(100) do
     n when n <= 70 ->
-      VirtualDB.query(db, ctx, "SELECT id, k, body FROM t1 WHERE k = ?", ["a"])
+      MarionetteDB.query(db, ctx, "SELECT id, k, body FROM t1 WHERE k = ?", ["a"])
 
     n when n <= 85 ->
-      VirtualDB.query(db, ctx, "INSERT INTO t3 (k, body) VALUES (?, ?)", ["s", String.duplicate("sustained ", 20)])
+      MarionetteDB.query(db, ctx, "INSERT INTO t3 (k, body) VALUES (?, ?)", ["s", String.duplicate("sustained ", 20)])
 
     n when n <= 93 ->
-      VirtualDB.transaction(db, ctx, [
+      MarionetteDB.transaction(db, ctx, [
         {"INSERT INTO t4 (k, body) VALUES ('tx', 'first')", []},
         {"UPDATE t4 SET body = 'second' WHERE k = 'tx' ORDER BY id DESC LIMIT 1", []}
       ])
 
     n when n <= 98 ->
-      VirtualDB.query(db, ctx, "SELECT COUNT(*), MAX(id) FROM t3")
+      MarionetteDB.query(db, ctx, "SELECT COUNT(*), MAX(id) FROM t3")
 
     99 ->
-      VirtualDB.describe(db, ctx)
+      MarionetteDB.describe(db, ctx)
 
     100 ->
-      VirtualDB.query(db, ctx, "DELETE FROM t3 ORDER BY id LIMIT 50")
+      MarionetteDB.query(db, ctx, "DELETE FROM t3 ORDER BY id LIMIT 50")
   end
 end
 

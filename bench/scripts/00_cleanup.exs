@@ -3,7 +3,7 @@ import Bench
 start()
 
 for {ctx, db} <- tenants(100) do
-  {:ok, _} = VirtualDB.query(db, ctx, "DROP TABLE IF EXISTS junk")
+  {:ok, _} = MarionetteDB.query(db, ctx, "DROP TABLE IF EXISTS junk")
 end
 
 IO.puts("clean")

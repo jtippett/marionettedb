@@ -1,11 +1,17 @@
-defmodule VirtualDB.RegistryTest do
+defmodule MarionetteDB.RegistryTest do
   use ExUnit.Case, async: false
 
-  alias VirtualDB.Registry.Record
+  alias MarionetteDB.Registry.Record
 
   setup_all do
-    {:ok, memory} = VirtualDB.Registry.Memory.start_link()
-    %{registries: [{VirtualDB.Registry.Memory, memory}, {VirtualDB.Registry.Ecto, VirtualDB.TestRepo}]}
+    {:ok, memory} = MarionetteDB.Registry.Memory.start_link()
+
+    %{
+      registries: [
+        {MarionetteDB.Registry.Memory, memory},
+        {MarionetteDB.Registry.Ecto, MarionetteDB.TestRepo}
+      ]
+    }
   end
 
   defp new(tenant, key) do
@@ -15,14 +21,14 @@ defmodule VirtualDB.RegistryTest do
       external_key: key,
       host_id: "h",
       key_id: "k1",
-      physical_name: VirtualDB.Credentials.new_physical_name(),
+      physical_name: MarionetteDB.Credentials.new_physical_name(),
       created_at: DateTime.utc_now()
     }
   end
 
   test "both implementations satisfy the registry contract", %{registries: registries} do
     for {mod, reg} <- registries do
-      tenant = VirtualDB.TestSupport.unique("tenant")
+      tenant = MarionetteDB.TestSupport.unique("tenant")
       rec = new(tenant, "a")
 
       assert mod.fetch(reg, tenant, "a") == :error

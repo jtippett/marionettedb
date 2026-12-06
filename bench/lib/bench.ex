@@ -4,8 +4,8 @@ end
 
 defmodule Bench.Migration do
   use Ecto.Migration
-  def up, do: VirtualDB.Registry.Ecto.Migration.up()
-  def down, do: VirtualDB.Registry.Ecto.Migration.down()
+  def up, do: MarionetteDB.Registry.Ecto.Migration.up()
+  def down, do: MarionetteDB.Registry.Ecto.Migration.down()
 end
 
 defmodule Bench do
@@ -30,10 +30,10 @@ defmodule Bench do
     Ecto.Migrator.up(Bench.Repo, 1, Bench.Migration, log: false)
 
     {:ok, _} =
-      VirtualDB.start_link(
+      MarionetteDB.start_link(
         [
           name: @instance,
-          registry: {VirtualDB.Registry.Ecto, Bench.Repo},
+          registry: {MarionetteDB.Registry.Ecto, Bench.Repo},
           master_key: "bench-master-key-bench-master-key-0123456789",
           host: [
             id: "ryzen",
@@ -56,7 +56,7 @@ defmodule Bench do
     :ok
   end
 
-  def context(i), do: VirtualDB.Context.new(@instance, tenant_id: "bench-#{i}")
+  def context(i), do: MarionetteDB.Context.new(@instance, tenant_id: "bench-#{i}")
 
   @doc "Opens the first `n` benchmark databases. Returns `[{context, handle}]`."
   def tenants(n, offset \\ 0) do
@@ -64,7 +64,7 @@ defmodule Bench do
     |> Task.async_stream(
       fn i ->
         ctx = context(i)
-        {:ok, db} = VirtualDB.open(ctx, "main")
+        {:ok, db} = MarionetteDB.open(ctx, "main")
         {ctx, db}
       end,
       max_concurrency: 32,
@@ -118,7 +118,7 @@ defmodule Bench do
   end
 
   def outcome({:ok, _}), do: :ok
-  def outcome({:error, %VirtualDB.Error{category: category}}), do: category
+  def outcome({:error, %MarionetteDB.Error{category: category}}), do: category
   def outcome(other), do: other
 
   def summary(samples) do

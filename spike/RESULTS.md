@@ -1,4 +1,4 @@
-# VirtualDB engine spike — results
+# MarionetteDB engine spike — results
 
 **Date:** 2026-12-06
 **Versions:** MariaDB 12.3.4 (LTS, official container image), MyXQL 0.9.0, DBConnection 2.10.3, Elixir 1.20, OTP 29

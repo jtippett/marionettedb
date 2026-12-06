@@ -1,7 +1,7 @@
-defmodule VirtualDB.TestSupport do
+defmodule MarionetteDB.TestSupport do
   @moduledoc false
-  alias VirtualDB.Adapter.MariaDB.Conn
-  alias VirtualDB.{Host, Instance}
+  alias MarionetteDB.Adapter.MariaDB.Conn
+  alias MarionetteDB.{Host, Instance}
 
   def host_opts do
     [
@@ -70,7 +70,7 @@ defmodule VirtualDB.TestSupport do
     {out, status} =
       System.cmd(
         "docker",
-        ~w(exec -i virtualdb-test mariadb -h127.0.0.1 -uroot -ptest-root --batch --raw) ++
+        ~w(exec -i marionettedb-test mariadb -h127.0.0.1 -uroot -ptest-root --batch --raw) ++
           [database, "-e", sql],
         stderr_to_stdout: true
       )
@@ -79,18 +79,18 @@ defmodule VirtualDB.TestSupport do
     out
   end
 
-  def export_dir, do: Path.join(System.tmp_dir!(), "virtualdb-test-exports")
+  def export_dir, do: Path.join(System.tmp_dir!(), "marionettedb-test-exports")
 
   def unique(prefix \\ "k"),
     do: "#{prefix}-#{System.unique_integer([:positive])}-#{:rand.uniform(1_000_000_000)}"
 end
 
-defmodule VirtualDB.TestSupport.FlakyRegistry do
+defmodule MarionetteDB.TestSupport.FlakyRegistry do
   @moduledoc false
   # The in-memory registry behind a switch: while the flag is set every call raises,
   # as a registry whose database cannot be reached does.
-  @behaviour VirtualDB.Registry
-  alias VirtualDB.Registry.Memory
+  @behaviour MarionetteDB.Registry
+  alias MarionetteDB.Registry.Memory
 
   for {name, arity} <- [
         fetch: 3,

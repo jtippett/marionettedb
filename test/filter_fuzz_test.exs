@@ -1,4 +1,4 @@
-defmodule VirtualDB.FilterFuzzTest do
+defmodule MarionetteDB.FilterFuzzTest do
   @moduledoc """
   Differential fuzz of the statement filter against the real server.
 
@@ -12,9 +12,9 @@ defmodule VirtualDB.FilterFuzzTest do
   """
   use ExUnit.Case, async: false
 
-  import VirtualDB.TestSupport
-  alias VirtualDB.Adapter.MariaDB.Conn
-  alias VirtualDB.{Context, Filter}
+  import MarionetteDB.TestSupport
+  alias MarionetteDB.Adapter.MariaDB.Conn
+  alias MarionetteDB.{Context, Filter}
 
   @moduletag timeout: :infinity
   @limits %{max_rows: 50, max_result_bytes: 100_000}
@@ -265,8 +265,8 @@ defmodule VirtualDB.FilterFuzzTest do
     :rand.seed(:exsss, {11, 22, 33})
     total = String.to_integer(System.get_env("FUZZ_CANDIDATES", "3000"))
     ctx = Context.new(VDB.Test, tenant_id: unique("fuzz"))
-    {:ok, db} = VirtualDB.open(ctx, "fuzz", create: true)
-    {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE fzt (id INT PRIMARY KEY AUTO_INCREMENT, v TEXT)")
+    {:ok, db} = MarionetteDB.open(ctx, "fuzz", create: true)
+    {:ok, _} = MarionetteDB.query(db, ctx, "CREATE TABLE fzt (id INT PRIMARY KEY AUTO_INCREMENT, v TEXT)")
     name = record(VDB.Test, db).physical_name
     {:ok, conn} = direct(VDB.Test, db)
     baseline = session(conn)

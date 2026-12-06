@@ -1,9 +1,9 @@
 # Cost of the administrative and background operations on a host holding 50,000 other databases.
 import Bench
-alias VirtualDB.{Admin, Reconciler, Stats}
+alias MarionetteDB.{Admin, Reconciler, Stats}
 File.mkdir_p!("/tmp/vdb-bench-exports")
-start(export_destinations: %{local: {VirtualDB.Export.File, dir: "/tmp/vdb-bench-exports"}})
-instance = VirtualDB.Instance.fetch!(instance())
+start(export_destinations: %{local: {MarionetteDB.Export.File, dir: "/tmp/vdb-bench-exports"}})
+instance = MarionetteDB.Instance.fetch!(instance())
 admin = Admin.Context.new(instance(), principal: "bench", capabilities: [:inventory, :read_content, :operate])
 [{_, a}, {_, b} | _] = tenants(2)
 time = fn label, fun ->

@@ -1,9 +1,9 @@
-defmodule VirtualDB.AdminTest do
+defmodule MarionetteDB.AdminTest do
   use ExUnit.Case, async: false
 
-  import VirtualDB.TestSupport
-  alias VirtualDB.{Admin, Context, Error, Instance, Stats}
-  alias VirtualDB.Adapter.MariaDB.Conn
+  import MarionetteDB.TestSupport
+  alias MarionetteDB.{Admin, Context, Error, Instance, Stats}
+  alias MarionetteDB.Adapter.MariaDB.Conn
 
   setup do
     tenant = unique("tenant")
@@ -11,11 +11,13 @@ defmodule VirtualDB.AdminTest do
 
     dbs =
       for key <- ~w(a b c) do
-        {:ok, db} = VirtualDB.open(ctx, key, create: true)
-        {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE memories (id INT PRIMARY KEY, content VARCHAR(50))")
+        {:ok, db} = MarionetteDB.open(ctx, key, create: true)
 
         {:ok, _} =
-          VirtualDB.query(db, ctx, "INSERT INTO memories VALUES (1, ?), (2, 'shared')", ["only-" <> key])
+          MarionetteDB.query(db, ctx, "CREATE TABLE memories (id INT PRIMARY KEY, content VARCHAR(50))")
+
+        {:ok, _} =
+          MarionetteDB.query(db, ctx, "INSERT INTO memories VALUES (1, ?), (2, 'shared')", ["only-" <> key])
 
         db
       end
@@ -70,7 +72,7 @@ defmodule VirtualDB.AdminTest do
       assert {:ok, %{table_count: 1, size_bytes: ^bytes, over_quota: []}} = Admin.get(admin, a.id)
 
       instance = Instance.fetch!(VDB.Test)
-      {:ok, _} = VirtualDB.query(b, ctx, "CREATE TABLE more (id INT)")
+      {:ok, _} = MarionetteDB.query(b, ctx, "CREATE TABLE more (id INT)")
       assert Stats.collect(instance) >= 1
       assert {:ok, %{table_count: 2}} = Admin.get(admin, b.id)
 
@@ -83,16 +85,16 @@ defmodule VirtualDB.AdminTest do
     test "a database over its limit is reported, and suspended when the policy says so" do
       ctx = Context.new(VDB.Tight, tenant_id: unique("tenant"))
       admin = Admin.Context.new(VDB.Tight, principal: "ops", capabilities: [:inventory, :operate])
-      {:ok, db} = VirtualDB.open(ctx, "big", create: true)
-      for t <- ~w(t1 t2 t3), do: {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE #{t} (id INT)")
+      {:ok, db} = MarionetteDB.open(ctx, "big", create: true)
+      for t <- ~w(t1 t2 t3), do: {:ok, _} = MarionetteDB.query(db, ctx, "CREATE TABLE #{t} (id INT)")
 
       assert {:ok, %{table_count: 3}} = Admin.stats(admin, db.id)
       assert {:ok, %{state: :suspended, over_quota: [:tables], note: note}} = Admin.get(admin, db.id)
       assert note =~ "over the tables limit"
-      assert {:error, %Error{category: :forbidden}} = VirtualDB.query(db, ctx, "SELECT 1")
+      assert {:error, %Error{category: :forbidden}} = MarionetteDB.query(db, ctx, "SELECT 1")
 
       assert Enum.any?(
-               VirtualDB.Audit.Memory.entries(VDB.TightAudit),
+               MarionetteDB.Audit.Memory.entries(VDB.TightAudit),
                &(&1.action == :quota_suspend and &1.principal == "system" and &1.database_ids == [db.id])
              )
     end
@@ -157,8 +159,8 @@ defmodule VirtualDB.AdminTest do
       ids = Enum.join(Enum.sort([a.id, b.id]), ",")
 
       assert %{rows: [[n]]} =
-               VirtualDB.TestRepo.query!(
-                 "SELECT COUNT(*) FROM virtualdb_audit WHERE action = 'query' AND (database_ids = ? OR database_ids = ?)",
+               MarionetteDB.TestRepo.query!(
+                 "SELECT COUNT(*) FROM marionettedb_audit WHERE action = 'query' AND (database_ids = ? OR database_ids = ?)",
                  [ids, Enum.join(Enum.reverse(Enum.sort([a.id, b.id])), ",")]
                )
 
@@ -180,7 +182,7 @@ defmodule VirtualDB.AdminTest do
       end
 
       # The filter is not what makes it read-only: the reader account itself cannot write or see the mysql schema.
-      host = VirtualDB.Host.new(host_opts())
+      host = MarionetteDB.Host.new(host_opts())
       name = record(VDB.Test, a).physical_name
       {:ok, conn} = Conn.connect(host, "vdb_reader", "reader-pw", nil)
 
@@ -189,20 +191,20 @@ defmodule VirtualDB.AdminTest do
             {"DROP TABLE `#{name}`.memories", [1142]},
             {"CREATE TABLE `#{name}`.x (id INT)", [1142]},
             {"SELECT * FROM mysql.global_priv", [1142, 1044]},
-            {"SELECT * FROM virtualdb_registry_test.virtualdb_databases", [1142, 1044]}
+            {"SELECT * FROM marionettedb_registry_test.marionettedb_databases", [1142, 1044]}
           ] do
         assert {:error, {:engine, code, _}} = Conn.command(conn, sql), sql
         assert code in codes, "#{sql} failed with #{code}"
       end
 
       Conn.close(conn)
-      assert {:ok, %{rows: [[2]]}} = VirtualDB.query(a, ctx, "SELECT COUNT(*) FROM memories")
+      assert {:ok, %{rows: [[2]]}} = MarionetteDB.query(a, ctx, "SELECT COUNT(*) FROM memories")
     end
 
     test "is bounded in rows and time" do
       ctx = Context.new(VDB.Tight, tenant_id: unique("tenant"))
       admin = Admin.Context.new(VDB.Tight, principal: "ops", capabilities: [:read_content])
-      {:ok, db} = VirtualDB.open(ctx, "x", create: true)
+      {:ok, db} = MarionetteDB.open(ctx, "x", create: true)
 
       assert {:ok, %{num_rows: 50, truncated: true}} =
                Admin.query(admin, "SELECT seq FROM seq_1_to_100000", [], database: db.id)
@@ -212,7 +214,7 @@ defmodule VirtualDB.AdminTest do
       assert {:error, %Error{category: :timeout}} = Admin.query(admin, slow, [], database: db.id)
       assert System.monotonic_time(:millisecond) - started < 3_500
 
-      entries = Enum.filter(VirtualDB.Audit.Memory.entries(VDB.TightAudit), &(&1.database_ids == [db.id]))
+      entries = Enum.filter(MarionetteDB.Audit.Memory.entries(VDB.TightAudit), &(&1.database_ids == [db.id]))
 
       assert [
                %{outcome: :attempt, detail: "sql:" <> _},

@@ -1,4 +1,4 @@
-defmodule VirtualDB.FaultTest do
+defmodule MarionetteDB.FaultTest do
   @moduledoc """
   Fault injection. A proxy between the gateway and the server breaks
   connections at every point of a request in turn, and the test checks what the
@@ -8,9 +8,9 @@ defmodule VirtualDB.FaultTest do
   """
   use ExUnit.Case, async: false
 
-  import VirtualDB.TestSupport
-  alias VirtualDB.{Admin, Context, Error, Instance, Lifecycle, Reconciler}
-  alias VirtualDB.TestSupport.FaultProxy
+  import MarionetteDB.TestSupport
+  alias MarionetteDB.{Admin, Context, Error, Instance, Lifecycle, Reconciler}
+  alias MarionetteDB.TestSupport.FaultProxy
 
   @moduletag timeout: 300_000
 
@@ -18,9 +18,9 @@ defmodule VirtualDB.FaultTest do
     {:ok, proxy} = FaultProxy.start_link(3307)
 
     {:ok, _} =
-      VirtualDB.start_link(
+      MarionetteDB.start_link(
         name: VDB.Fault,
-        registry: {VirtualDB.Registry.Ecto, VirtualDB.TestRepo},
+        registry: {MarionetteDB.Registry.Ecto, MarionetteDB.TestRepo},
         host: Keyword.put(host_opts(), :port, FaultProxy.port(proxy)),
         master_key: master_key(),
         policy: [
@@ -42,10 +42,10 @@ defmodule VirtualDB.FaultTest do
     tenant = unique("tenant")
     # Set up through the ordinary instance; the faulty one shares its registry and host.
     good = Context.new(VDB.Test, tenant_id: tenant)
-    {:ok, db} = VirtualDB.open(good, "main", create: true)
-    {:ok, _} = VirtualDB.query(db, good, "CREATE TABLE f (n BIGINT)")
+    {:ok, db} = MarionetteDB.open(good, "main", create: true)
+    {:ok, _} = MarionetteDB.query(db, good, "CREATE TABLE f (n BIGINT)")
     ctx = Context.new(VDB.Fault, tenant_id: tenant)
-    {:ok, _} = VirtualDB.query(db, ctx, "SELECT 1")
+    {:ok, _} = MarionetteDB.query(db, ctx, "SELECT 1")
     %{ctx: ctx, good: good, db: db, name: record(VDB.Test, db).physical_name}
   end
 
@@ -61,7 +61,7 @@ defmodule VirtualDB.FaultTest do
   end
 
   defp present(c, id) do
-    {:ok, %{rows: [[n]]}} = VirtualDB.query(c.db, c.good, "SELECT COUNT(*) FROM f WHERE n = ?", [id])
+    {:ok, %{rows: [[n]]}} = MarionetteDB.query(c.db, c.good, "SELECT COUNT(*) FROM f WHERE n = ?", [id])
     n
   end
 
@@ -103,7 +103,7 @@ defmodule VirtualDB.FaultTest do
 
   describe "a connection cut at every point" do
     test "of a single write: the answer is never wrong and nothing runs twice", c do
-      insert = fn id -> VirtualDB.query(c.db, c.ctx, "INSERT INTO f VALUES (?)", [id]) end
+      insert = fn id -> MarionetteDB.query(c.db, c.ctx, "INSERT INTO f VALUES (?)", [id]) end
       total = records(c.proxy, fn -> {:ok, _} = insert.(next_id()) end)
       assert total >= 4
 
@@ -124,7 +124,7 @@ defmodule VirtualDB.FaultTest do
 
     test "of a transaction: all or nothing, and a lost COMMIT answer is reported as unknown", c do
       transaction = fn id ->
-        VirtualDB.transaction(c.db, c.ctx, [
+        MarionetteDB.transaction(c.db, c.ctx, [
           {"INSERT INTO f VALUES (?)", [id]},
           {"INSERT INTO f VALUES (?)", [id]}
         ])
@@ -154,7 +154,7 @@ defmodule VirtualDB.FaultTest do
     end
 
     test "of a schema change", c do
-      create = fn id -> VirtualDB.query(c.db, c.ctx, "CREATE TABLE d#{id} (i INT)") end
+      create = fn id -> MarionetteDB.query(c.db, c.ctx, "CREATE TABLE d#{id} (i INT)") end
       total = records(c.proxy, fn -> {:ok, _} = create.(next_id()) end)
 
       exists = fn id ->
@@ -176,7 +176,7 @@ defmodule VirtualDB.FaultTest do
 
   describe "a server that stops answering" do
     test "never hangs a caller, and a write it may have applied is reported as unknown", c do
-      insert = fn id -> VirtualDB.query(c.db, c.ctx, "INSERT INTO f VALUES (?)", [id]) end
+      insert = fn id -> MarionetteDB.query(c.db, c.ctx, "INSERT INTO f VALUES (?)", [id]) end
       total = records(c.proxy, fn -> {:ok, _} = insert.(next_id()) end)
       outcomes = sweep(c, for(k <- 1..total, do: {:blackhole, k}), insert, &present(c, &1), 1)
 
@@ -196,19 +196,19 @@ defmodule VirtualDB.FaultTest do
       admin = Admin.Context.new(VDB.Fault, principal: "ops", capabilities: [:inventory, :operate])
       FaultProxy.refuse(c.proxy, true)
 
-      assert {:error, %Error{category: :unavailable}} = VirtualDB.query(c.db, c.ctx, "SELECT 1")
+      assert {:error, %Error{category: :unavailable}} = MarionetteDB.query(c.db, c.ctx, "SELECT 1")
 
       assert {:error, %Error{category: :unavailable}} =
-               VirtualDB.query(c.db, c.ctx, "INSERT INTO f VALUES (1)")
+               MarionetteDB.query(c.db, c.ctx, "INSERT INTO f VALUES (1)")
 
       # The suspension cannot reach the host, but it is recorded, and this node refuses at once.
       assert {:error, %Error{category: :unavailable, message: message}} = Admin.suspend(admin, c.db.id)
       assert message =~ "recorded"
       assert {:ok, %{state: :suspended}} = Admin.get(admin, c.db.id)
-      assert {:error, %Error{category: :forbidden}} = VirtualDB.query(c.db, c.ctx, "SELECT 1")
+      assert {:error, %Error{category: :forbidden}} = MarionetteDB.query(c.db, c.ctx, "SELECT 1")
       # The host never heard of it: the account still accepts logins.
       assert {:ok, conn} = direct(VDB.Test, c.db)
-      VirtualDB.Adapter.MariaDB.Conn.close(conn)
+      MarionetteDB.Adapter.MariaDB.Conn.close(conn)
 
       # When the host is back, the reconciler applies what was recorded.
       FaultProxy.refuse(c.proxy, false)
@@ -228,7 +228,7 @@ defmodule VirtualDB.FaultTest do
 
   describe "a worker that dies part-way" do
     test "through creating a database: the next caller finishes it, whatever the step", c do
-      create = fn key -> VirtualDB.open(c.ctx, key, create: true) end
+      create = fn key -> MarionetteDB.open(c.ctx, key, create: true) end
 
       # Creation uses two connections: the provisioning account, then the new account to verify it.
       counts =
@@ -249,8 +249,8 @@ defmodule VirtualDB.FaultTest do
 
             {:error, %Error{category: :unavailable}} ->
               # What the dead worker left behind is old enough to be taken over.
-              VirtualDB.TestRepo.query!(
-                "UPDATE virtualdb_databases SET created_at = created_at - INTERVAL 1 MINUTE " <>
+              MarionetteDB.TestRepo.query!(
+                "UPDATE marionettedb_databases SET created_at = created_at - INTERVAL 1 MINUTE " <>
                   "WHERE tenant_id = ? AND live_key = ?",
                 [c.ctx.tenant_id, key]
               )
@@ -259,7 +259,7 @@ defmodule VirtualDB.FaultTest do
               db
           end
 
-        assert {:ok, _} = VirtualDB.query(db, c.ctx, "CREATE TABLE works (id INT)"),
+        assert {:ok, _} = MarionetteDB.query(db, c.ctx, "CREATE TABLE works (id INT)"),
                "unusable after #{inspect({connection, k, how})}"
 
         assert {:ok, %{database: true, account: true}} =
@@ -276,8 +276,8 @@ defmodule VirtualDB.FaultTest do
 
       fresh = fn ->
         key = unique("purge")
-        {:ok, db} = VirtualDB.open(c.good, key, create: true)
-        {:ok, _} = VirtualDB.query(db, c.good, "CREATE TABLE t (id INT)")
+        {:ok, db} = MarionetteDB.open(c.good, key, create: true)
+        {:ok, _} = MarionetteDB.query(db, c.good, "CREATE TABLE t (id INT)")
         {db, key, record(VDB.Test, db).physical_name}
       end
 
@@ -314,7 +314,7 @@ defmodule VirtualDB.FaultTest do
 
     test "a caller killed mid-statement has its statement stopped at once", c do
       slow = "SELECT COUNT(*) FROM seq_1_to_100000 a JOIN seq_1_to_100000 b ON a.seq <> b.seq"
-      caller = spawn(fn -> VirtualDB.query(c.db, c.ctx, slow) end)
+      caller = spawn(fn -> MarionetteDB.query(c.db, c.ctx, slow) end)
 
       running = fn ->
         root!("SELECT COUNT(*) FROM information_schema.processlist WHERE user = '#{c.name}'").rows
@@ -328,18 +328,18 @@ defmodule VirtualDB.FaultTest do
       killed = System.monotonic_time(:millisecond)
       wait_until(fn -> running.() == [[0]] end, 100)
       assert System.monotonic_time(:millisecond) - killed < 2_000
-      assert {:ok, _} = VirtualDB.query(c.db, c.ctx, "SELECT 1")
+      assert {:ok, _} = MarionetteDB.query(c.db, c.ctx, "SELECT 1")
     end
   end
 
   describe "admission" do
     test "a node at its execution limit answers busy, then recovers" do
-      {:ok, registry} = VirtualDB.Registry.Memory.start_link()
+      {:ok, registry} = MarionetteDB.Registry.Memory.start_link()
 
       {:ok, _} =
-        VirtualDB.start_link(
+        MarionetteDB.start_link(
           name: VDB.Narrow,
-          registry: {VirtualDB.Registry.Memory, registry},
+          registry: {MarionetteDB.Registry.Memory, registry},
           host: host_opts(),
           master_key: master_key(),
           policy: [max_concurrent_executions: 2, busy_wait_ms: 200, query_timeout_ms: 3_000],
@@ -348,31 +348,31 @@ defmodule VirtualDB.FaultTest do
         )
 
       ctx = Context.new(VDB.Narrow, tenant_id: unique("tenant"))
-      dbs = for key <- ~w(a b c), do: elem(VirtualDB.open(ctx, key, create: true), 1)
+      dbs = for key <- ~w(a b c), do: elem(MarionetteDB.open(ctx, key, create: true), 1)
       [a, b, third] = dbs
       slow = "SELECT COUNT(*) FROM seq_1_to_30000 x JOIN seq_1_to_30000 y ON x.seq <> y.seq"
-      busy = for db <- [a, b], do: Task.async(fn -> VirtualDB.query(db, ctx, slow) end)
+      busy = for db <- [a, b], do: Task.async(fn -> MarionetteDB.query(db, ctx, slow) end)
       Process.sleep(300)
 
-      assert {:error, %Error{category: :busy}} = VirtualDB.query(third, ctx, "SELECT 1")
+      assert {:error, %Error{category: :busy}} = MarionetteDB.query(third, ctx, "SELECT 1")
       Task.await_many(busy, 10_000)
-      assert {:ok, _} = VirtualDB.query(third, ctx, "SELECT 1")
+      assert {:ok, _} = MarionetteDB.query(third, ctx, "SELECT 1")
     end
   end
 
   describe "a registry that is down" do
     test "every call answers with an error instead of raising, and cached databases keep working" do
-      {:ok, memory} = VirtualDB.Registry.Memory.start_link()
-      {:ok, _} = VirtualDB.Audit.Memory.start_link(name: VDB.FlakyAudit)
+      {:ok, memory} = MarionetteDB.Registry.Memory.start_link()
+      {:ok, _} = MarionetteDB.Audit.Memory.start_link(name: VDB.FlakyAudit)
       flag = :atomics.new(1, [])
 
       {:ok, _} =
-        VirtualDB.start_link(
+        MarionetteDB.start_link(
           name: VDB.Flaky,
-          registry: {VirtualDB.TestSupport.FlakyRegistry, {memory, flag}},
+          registry: {MarionetteDB.TestSupport.FlakyRegistry, {memory, flag}},
           host: host_opts(),
           master_key: master_key(),
-          audit: {VirtualDB.Audit.Memory, VDB.FlakyAudit},
+          audit: {MarionetteDB.Audit.Memory, VDB.FlakyAudit},
           registry_ttl_ms: 400,
           maintenance_interval_ms: nil,
           check_host: false
@@ -380,31 +380,33 @@ defmodule VirtualDB.FaultTest do
 
       ctx = Context.new(VDB.Flaky, tenant_id: unique("tenant"))
       admin = Admin.Context.new(VDB.Flaky, principal: "ops", capabilities: [:inventory, :operate])
-      {:ok, db} = VirtualDB.open(ctx, "main", create: true)
-      {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE t (id INT)")
+      {:ok, db} = MarionetteDB.open(ctx, "main", create: true)
+      {:ok, _} = MarionetteDB.query(db, ctx, "CREATE TABLE t (id INT)")
 
       :atomics.put(flag, 1, 1)
       # Within the cache's lifetime the registry is not consulted at all.
-      assert {:ok, _} = VirtualDB.query(db, ctx, "INSERT INTO t VALUES (1)")
+      assert {:ok, _} = MarionetteDB.query(db, ctx, "INSERT INTO t VALUES (1)")
       Process.sleep(500)
 
-      assert {:error, %Error{category: :unavailable, message: message}} = VirtualDB.query(db, ctx, "SELECT 1")
+      assert {:error, %Error{category: :unavailable, message: message}} =
+               MarionetteDB.query(db, ctx, "SELECT 1")
+
       assert message =~ "registry"
-      assert {:error, %Error{category: :unavailable}} = VirtualDB.open(ctx, "other", create: true)
-      assert {:error, %Error{category: :unavailable}} = VirtualDB.transaction(db, ctx, [{"SELECT 1", []}])
-      assert {:error, %Error{category: :unavailable}} = VirtualDB.describe(db, ctx)
+      assert {:error, %Error{category: :unavailable}} = MarionetteDB.open(ctx, "other", create: true)
+      assert {:error, %Error{category: :unavailable}} = MarionetteDB.transaction(db, ctx, [{"SELECT 1", []}])
+      assert {:error, %Error{category: :unavailable}} = MarionetteDB.describe(db, ctx)
       assert {:error, %Error{category: :unavailable}} = Admin.list(admin)
       assert {:error, %Error{category: :unavailable}} = Admin.suspend(admin, db.id)
 
       # The audit log says how the attempt ended, not only that it began.
       assert [:attempt, :unavailable] =
                for(
-                 %{action: :suspend, outcome: outcome} <- VirtualDB.Audit.Memory.entries(VDB.FlakyAudit),
+                 %{action: :suspend, outcome: outcome} <- MarionetteDB.Audit.Memory.entries(VDB.FlakyAudit),
                  do: outcome
                )
 
       :atomics.put(flag, 1, 0)
-      assert {:ok, %{rows: [[1]]}} = VirtualDB.query(db, ctx, "SELECT COUNT(*) FROM t")
+      assert {:ok, %{rows: [[1]]}} = MarionetteDB.query(db, ctx, "SELECT COUNT(*) FROM t")
       assert {:ok, %{state: :ready}} = Admin.get(admin, db.id)
     end
   end

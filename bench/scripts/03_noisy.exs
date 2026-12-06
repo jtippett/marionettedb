@@ -10,9 +10,9 @@ all = tenants(64)
 # (which the server materializes on disk for the cursor), and an insert.
 ordinary = fn {ctx, db} ->
   case :rand.uniform(3) do
-    1 -> VirtualDB.query(db, ctx, "SELECT id, k FROM t1 WHERE k = ?", ["a"])
-    2 -> VirtualDB.query(db, ctx, "SELECT * FROM t1")
-    3 -> VirtualDB.query(db, ctx, "INSERT INTO t2 (k, body) VALUES ('n', 'noise test')")
+    1 -> MarionetteDB.query(db, ctx, "SELECT id, k FROM t1 WHERE k = ?", ["a"])
+    2 -> MarionetteDB.query(db, ctx, "SELECT * FROM t1")
+    3 -> MarionetteDB.query(db, ctx, "INSERT INTO t2 (k, body) VALUES ('n', 'noise test')")
   end
 end
 
@@ -38,7 +38,7 @@ run = fn label, count, kind ->
         k = if kind == :mixed, do: Enum.at([:cpu, :spill, :sort, :write], rem(i, 4)), else: kind
 
         Stream.repeatedly(fn ->
-          for sql <- abuse[k], do: send(parent, {:abuse, outcome(VirtualDB.query(db, ctx, sql))})
+          for sql <- abuse[k], do: send(parent, {:abuse, outcome(MarionetteDB.query(db, ctx, sql))})
         end)
         |> Stream.run()
       end)
@@ -75,5 +75,5 @@ end
 Process.sleep(12_000)
 
 for {ctx, db} <- abusers do
-  {:ok, _} = VirtualDB.query(db, ctx, "DROP TABLE IF EXISTS junk")
+  {:ok, _} = MarionetteDB.query(db, ctx, "DROP TABLE IF EXISTS junk")
 end

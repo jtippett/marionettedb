@@ -1,13 +1,13 @@
-defmodule VirtualDB.ExportTest do
+defmodule MarionetteDB.ExportTest do
   use ExUnit.Case, async: false
 
-  import VirtualDB.TestSupport
-  alias VirtualDB.{Admin, Context, Error}
+  import MarionetteDB.TestSupport
+  alias MarionetteDB.{Admin, Context, Error}
 
   setup do
     ctx = Context.new(VDB.Test, tenant_id: unique("tenant"))
     admin = Admin.Context.new(VDB.Test, principal: "ops", capabilities: [:inventory, :operate])
-    {:ok, db} = VirtualDB.open(ctx, "thread", create: true)
+    {:ok, db} = MarionetteDB.open(ctx, "thread", create: true)
     %{ctx: ctx, admin: admin, db: db, name: record(VDB.Test, db).physical_name}
   end
 
@@ -30,19 +30,19 @@ defmodule VirtualDB.ExportTest do
   """
 
   test "an export loads into an empty database and reproduces every value", c do
-    {:ok, _} = VirtualDB.query(c.db, c.ctx, @types)
+    {:ok, _} = MarionetteDB.query(c.db, c.ctx, @types)
 
     {:ok, _} =
-      VirtualDB.query(
+      MarionetteDB.query(
         c.db,
         c.ctx,
         "CREATE TABLE child (id INT PRIMARY KEY, parent BIGINT, FOREIGN KEY (parent) REFERENCES everything (id))"
       )
 
-    {:ok, _} = VirtualDB.query(c.db, c.ctx, "CREATE TABLE empty_table (id INT)")
+    {:ok, _} = MarionetteDB.query(c.db, c.ctx, "CREATE TABLE empty_table (id INT)")
     # A table of generated columns only still has rows.
-    {:ok, _} = VirtualDB.query(c.db, c.ctx, "CREATE TABLE gen_only (seven INT AS (7) VIRTUAL)")
-    {:ok, _} = VirtualDB.query(c.db, c.ctx, "INSERT INTO gen_only () VALUES (), (), ()")
+    {:ok, _} = MarionetteDB.query(c.db, c.ctx, "CREATE TABLE gen_only (seven INT AS (7) VIRTUAL)")
+    {:ok, _} = MarionetteDB.query(c.db, c.ctx, "INSERT INTO gen_only () VALUES (), (), ()")
 
     # Awkward values go in as root so the gateway's own limits are not what is being tested.
     root_client!(c.name, ~S"""
@@ -85,7 +85,7 @@ defmodule VirtualDB.ExportTest do
 
     {out, 0} =
       System.shell(
-        "docker exec -i virtualdb-test mariadb -h127.0.0.1 -uroot -ptest-root #{target} < '#{path}' 2>&1"
+        "docker exec -i marionettedb-test mariadb -h127.0.0.1 -uroot -ptest-root #{target} < '#{path}' 2>&1"
       )
 
     assert out == ""
@@ -131,21 +131,21 @@ defmodule VirtualDB.ExportTest do
 
     # The database was never suspended.
     assert {:ok, %{state: :ready, note: nil}} = Admin.get(c.admin, c.db.id)
-    assert {:ok, %{rows: [[3003]]}} = VirtualDB.query(c.db, c.ctx, "SELECT COUNT(*) FROM everything")
+    assert {:ok, %{rows: [[3003]]}} = MarionetteDB.query(c.db, c.ctx, "SELECT COUNT(*) FROM everything")
   end
 
   test "a suspended database stays suspended, and an empty one exports", c do
     {:ok, _} = Admin.suspend(c.admin, c.db.id)
     assert {:ok, %{tables: 0, rows: 0, location: path}} = Admin.export(c.admin, c.db.id, :local)
-    assert File.read!(path) =~ "VirtualDB export"
+    assert File.read!(path) =~ "MarionetteDB export"
     assert {:ok, %{state: :suspended}} = Admin.get(c.admin, c.db.id)
   end
 
   test "a table the export cannot reproduce fails it instead of being left out", c do
-    {:ok, _} = VirtualDB.query(c.db, c.ctx, "CREATE TABLE plain (id INT)")
+    {:ok, _} = MarionetteDB.query(c.db, c.ctx, "CREATE TABLE plain (id INT)")
     # The gateway refuses this statement; it is created behind its back.
     assert {:error, %Error{category: :unsupported_sql}} =
-             VirtualDB.query(c.db, c.ctx, "CREATE TABLE history (id INT) WITH SYSTEM VERSIONING")
+             MarionetteDB.query(c.db, c.ctx, "CREATE TABLE history (id INT) WITH SYSTEM VERSIONING")
 
     {:ok, _} = direct_sql(VDB.Test, c.db, "CREATE TABLE history (id INT) WITH SYSTEM VERSIONING")
 
@@ -159,7 +159,7 @@ defmodule VirtualDB.ExportTest do
   test "an export is one point in time and stops nothing" do
     # Observed through a destination that calls back into the test.
     defmodule Probe do
-      @behaviour VirtualDB.Export
+      @behaviour MarionetteDB.Export
       def open(pid, _), do: {:ok, pid}
 
       def write(pid, data) do
@@ -172,21 +172,24 @@ defmodule VirtualDB.ExportTest do
     end
 
     {:ok, _} =
-      VirtualDB.start_link(
+      MarionetteDB.start_link(
         name: VDB.Probe,
-        registry: {VirtualDB.Registry.Ecto, VirtualDB.TestRepo},
+        registry: {MarionetteDB.Registry.Ecto, MarionetteDB.TestRepo},
         host: host_opts(),
         master_key: master_key(),
-        export_destinations: %{probe: {Probe, self()}, broken: {VirtualDB.Export.File, dir: "/dev/null/nope"}},
+        export_destinations: %{
+          probe: {Probe, self()},
+          broken: {MarionetteDB.Export.File, dir: "/dev/null/nope"}
+        },
         maintenance_interval_ms: nil,
         check_host: false
       )
 
     ctx = Context.new(VDB.Probe, tenant_id: unique("tenant"))
     admin = Admin.Context.new(VDB.Probe, principal: "ops", capabilities: [:inventory, :operate])
-    {:ok, db} = VirtualDB.open(ctx, "x", create: true)
-    {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE t (id INT)")
-    {:ok, _} = VirtualDB.query(db, ctx, "INSERT INTO t VALUES (111)")
+    {:ok, db} = MarionetteDB.open(ctx, "x", create: true)
+    {:ok, _} = MarionetteDB.query(db, ctx, "CREATE TABLE t (id INT)")
+    {:ok, _} = MarionetteDB.query(db, ctx, "INSERT INTO t VALUES (111)")
 
     # Lets the rest of a dump through and returns what was written.
     drain = fn ->
@@ -207,7 +210,7 @@ defmodule VirtualDB.ExportTest do
     # write made now succeeds, and is not in the dump.
     export = Task.async(fn -> Admin.export(admin, db.id, :probe) end)
     assert_receive {:writing, writer, _header}, 5_000
-    assert {:ok, _} = VirtualDB.query(db, ctx, "INSERT INTO t VALUES (222)")
+    assert {:ok, _} = MarionetteDB.query(db, ctx, "INSERT INTO t VALUES (222)")
     send(writer, :go)
     dump = drain.()
     assert {:ok, %{location: "probe", rows: 1}} = Task.await(export, 10_000)
@@ -236,7 +239,7 @@ defmodule VirtualDB.ExportTest do
       send(writer, :go)
       assert_receive {:writing, writer, definition}, 5_000
       assert definition =~ "CREATE TABLE"
-      assert {:ok, _} = VirtualDB.query(db, ctx, change)
+      assert {:ok, _} = MarionetteDB.query(db, ctx, change)
       send(writer, :go)
       drain.()
       assert {:error, %Error{category: :conflict}} = Task.await(export, 10_000), change
@@ -246,11 +249,11 @@ defmodule VirtualDB.ExportTest do
     # A table emptied, rebuilt or dropped under the export fails it cleanly:
     # the dump is never a mix of the snapshot and something newer.
     for change <- ["TRUNCATE TABLE t", "ALTER TABLE t FORCE", "DROP TABLE t"] do
-      {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE IF NOT EXISTS t (id INT)")
-      {:ok, _} = VirtualDB.query(db, ctx, "INSERT INTO t VALUES (333)")
+      {:ok, _} = MarionetteDB.query(db, ctx, "CREATE TABLE IF NOT EXISTS t (id INT)")
+      {:ok, _} = MarionetteDB.query(db, ctx, "INSERT INTO t VALUES (333)")
       export = Task.async(fn -> Admin.export(admin, db.id, :probe) end)
       assert_receive {:writing, writer, _}, 5_000
-      assert {:ok, _} = VirtualDB.query(db, ctx, change)
+      assert {:ok, _} = MarionetteDB.query(db, ctx, change)
       send(writer, :go)
       drain.()
       assert {:error, %Error{category: :conflict, message: message}} = Task.await(export, 10_000), change
@@ -258,7 +261,7 @@ defmodule VirtualDB.ExportTest do
       assert_receive :aborted
     end
 
-    {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE t (id INT)")
+    {:ok, _} = MarionetteDB.query(db, ctx, "CREATE TABLE t (id INT)")
 
     # A destination that fails: the partial export is discarded.
     export = Task.async(fn -> Admin.export(admin, db.id, :probe) end)

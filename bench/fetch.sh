@@ -2,4 +2,4 @@
 # Copies benchmark output back from ryzen.local.
 set -euo pipefail
 cd "$(dirname "$0")"
-rsync -az ryzen.local:virtualdb/bench/results/ results/
+rsync -az ryzen.local:marionettedb/bench/results/ results/

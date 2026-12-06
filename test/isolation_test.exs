@@ -1,4 +1,4 @@
-defmodule VirtualDB.IsolationTest do
+defmodule MarionetteDB.IsolationTest do
   @moduledoc """
   The security boundary's own test. Every statement here is sent directly to
   MariaDB as a tenant account, with no gateway and no filter. If isolation only
@@ -6,17 +6,17 @@ defmodule VirtualDB.IsolationTest do
   """
   use ExUnit.Case, async: true
 
-  import VirtualDB.TestSupport
-  alias VirtualDB.Context
+  import MarionetteDB.TestSupport
+  alias MarionetteDB.Context
 
   setup_all do
     a_ctx = Context.new(VDB.Test, tenant_id: unique("tenant"))
     b_ctx = Context.new(VDB.Test, tenant_id: unique("tenant"))
-    {:ok, a} = VirtualDB.open(a_ctx, "a", create: true)
-    {:ok, b} = VirtualDB.open(b_ctx, "b", create: true)
-    {:ok, _} = VirtualDB.query(b, b_ctx, "CREATE TABLE secrets (id INT PRIMARY KEY, v TEXT)")
-    {:ok, _} = VirtualDB.query(b, b_ctx, "INSERT INTO secrets VALUES (1, 'b-secret')")
-    {:ok, _} = VirtualDB.query(a, a_ctx, "CREATE TABLE own (id INT PRIMARY KEY)")
+    {:ok, a} = MarionetteDB.open(a_ctx, "a", create: true)
+    {:ok, b} = MarionetteDB.open(b_ctx, "b", create: true)
+    {:ok, _} = MarionetteDB.query(b, b_ctx, "CREATE TABLE secrets (id INT PRIMARY KEY, v TEXT)")
+    {:ok, _} = MarionetteDB.query(b, b_ctx, "INSERT INTO secrets VALUES (1, 'b-secret')")
+    {:ok, _} = MarionetteDB.query(a, a_ctx, "CREATE TABLE own (id INT PRIMARY KEY)")
 
     %{
       a: a,
@@ -55,7 +55,7 @@ defmodule VirtualDB.IsolationTest do
       assert denied?(direct_sql(VDB.Test, a, sql)), "not denied: #{sql}"
     end
 
-    assert {:ok, %{rows: [[1, "b-secret"]]}} = VirtualDB.query(b, b_ctx, "SELECT * FROM secrets")
+    assert {:ok, %{rows: [[1, "b-secret"]]}} = MarionetteDB.query(b, b_ctx, "SELECT * FROM secrets")
   end
 
   test "a tenant cannot read accounts, grants or the control plane", %{a: a, b_name: b_name} do
@@ -65,7 +65,7 @@ defmodule VirtualDB.IsolationTest do
           "SELECT * FROM mysql.db",
           "SHOW GRANTS FOR '#{b_name}'@'%'",
           "SHOW CREATE USER '#{b_name}'@'%'",
-          "SELECT * FROM virtualdb_registry_test.virtualdb_databases"
+          "SELECT * FROM marionettedb_registry_test.marionettedb_databases"
         ] do
       assert denied?(direct_sql(VDB.Test, a, sql)), "not denied: #{sql}"
     end
@@ -138,10 +138,10 @@ defmodule VirtualDB.IsolationTest do
 
   test "a tenant cannot kill another tenant's session", %{a: a, b: b} do
     {:ok, b_conn} = direct(VDB.Test, b)
-    id = VirtualDB.Adapter.MariaDB.Conn.connection_id(b_conn)
+    id = MarionetteDB.Adapter.MariaDB.Conn.connection_id(b_conn)
     assert denied?(direct_sql(VDB.Test, a, "KILL #{id}"))
-    assert {:ok, _} = VirtualDB.Adapter.MariaDB.Conn.command(b_conn, "SELECT 1")
-    VirtualDB.Adapter.MariaDB.Conn.close(b_conn)
+    assert {:ok, _} = MarionetteDB.Adapter.MariaDB.Conn.command(b_conn, "SELECT 1")
+    MarionetteDB.Adapter.MariaDB.Conn.close(b_conn)
   end
 
   test "tables are always InnoDB, whatever the tenant asks for", %{a: a} do
@@ -180,19 +180,19 @@ defmodule VirtualDB.IsolationTest do
 
     {:ok, held} = direct(VDB.Test, a)
     assert {:error, {:engine, 1226, _}} = direct(VDB.Test, a)
-    VirtualDB.Adapter.MariaDB.Conn.close(held)
+    MarionetteDB.Adapter.MariaDB.Conn.close(held)
   end
 
   test "the tenant account requires TLS", %{a: a} do
-    instance = VirtualDB.Instance.fetch!(VDB.Test)
+    instance = MarionetteDB.Instance.fetch!(VDB.Test)
     rec = record(VDB.Test, a)
     plain = %{instance.host | ssl: false}
 
     assert {:error, {:engine, 1045, _}} =
-             VirtualDB.Adapter.MariaDB.Conn.connect(
+             MarionetteDB.Adapter.MariaDB.Conn.connect(
                plain,
                rec.physical_name,
-               elem(VirtualDB.Instance.secret(instance, rec), 1),
+               elem(MarionetteDB.Instance.secret(instance, rec), 1),
                rec.physical_name
              )
   end

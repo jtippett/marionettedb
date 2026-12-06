@@ -1,5 +1,5 @@
 
-## Provisioning 2000 databases through VirtualDB.open/3 (8 at a time)
+## Provisioning 2000 databases through MarionetteDB.open/3 (8 at a time)
 
   create (reserve, create, grant, verify):     n=  2000  p50   211.7  p95   273.3  p99   299.1  max   332.2 ms
   throughput:                                  38.1 databases/s

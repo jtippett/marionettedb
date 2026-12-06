@@ -4,7 +4,7 @@
 #        ./server.sh stop    remove the container and its data
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-name=virtualdb-quickstart
+name=marionettedb-quickstart
 engine="$(command -v docker || command -v podman)" || { echo "docker or podman is required"; exit 1; }
 
 if [ "${1:-}" = "stop" ]; then "$engine" rm -f "$name" >/dev/null 2>&1 || true; echo stopped; exit 0; fi
@@ -13,7 +13,7 @@ if ! "$engine" ps --format '{{.Names}}' | grep -qx "$name"; then
   "$engine" rm -f "$name" >/dev/null 2>&1 || true
   "$engine" run -d --name "$name" -p 127.0.0.1:3308:3306 \
     -e MARIADB_ROOT_PASSWORD=quickstart-root -e MARIADB_ROOT_HOST=% \
-    -v "$here/my.cnf":/etc/mysql/conf.d/virtualdb.cnf:ro \
+    -v "$here/my.cnf":/etc/mysql/conf.d/marionettedb.cnf:ro \
     docker.io/library/mariadb:12.3.4 >/dev/null
 fi
 

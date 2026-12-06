@@ -1,6 +1,6 @@
-defmodule VirtualDB.FilterTest do
+defmodule MarionetteDB.FilterTest do
   use ExUnit.Case, async: true
-  import VirtualDB.Filter, only: [classify: 1]
+  import MarionetteDB.Filter, only: [classify: 1]
 
   @accept [
     {"SELECT 1", :read},

@@ -1,5 +1,5 @@
 defmodule Spike do
-  @moduledoc "Helpers for the VirtualDB engine spike. Throwaway code."
+  @moduledoc "Helpers for the MarionetteDB engine spike. Throwaway code."
 
   @host "127.0.0.1"
   @port 3307

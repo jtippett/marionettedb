@@ -1,8 +1,8 @@
-# VirtualDB
+# MarionetteDB
 
 Private, persistent SQL databases on a shared MariaDB server: one real database and one restricted account per logical key, for example one per AI conversation thread. Agents write native MariaDB SQL; the application never handles credentials, physical names or connections.
 
-**Status:** 0.1.0, for trying out. Phases 2 and 3 of the [specification](virtualdb-v1-spec.md) are implemented: the safe execution core, and lifecycle and administration. Hardening is under way: fault injection, verified TLS, a capacity benchmark, credential rotation and independent review are done; runbooks and testing across several machines are not. Not ready for production.
+**Status:** 0.1.0, for trying out. Phases 2 and 3 of the [specification](https://github.com/jtippett/marionettedb/blob/main/marionettedb-v1-spec.md) are implemented: the safe execution core, and lifecycle and administration. Hardening is under way: fault injection, verified TLS, a capacity benchmark, credential rotation and independent review are done; runbooks and testing across several machines are not. Not ready for production.
 
 ## Try it
 
@@ -17,17 +17,17 @@ iex quickstart.exs       # the same, then a prompt with the instance still runni
 ## Installation
 
 ```elixir
-{:virtualdb, "~> 0.1.0"}
+{:marionettedb, "~> 0.1.0"}
 ```
 
 Requires Elixir 1.17 or later and MariaDB 12.3. `ecto_sql` is optional and only needed for the Ecto registry and audit sink.
 
 ```elixir
 children = [
-  {VirtualDB,
-   name: MyApp.VDB,
-   registry: {VirtualDB.Registry.Ecto, MyApp.Repo},
-   master_key: System.fetch_env!("VIRTUALDB_MASTER_KEY"),
+  {MarionetteDB,
+   name: MyApp.MDB,
+   registry: {MarionetteDB.Registry.Ecto, MyApp.Repo},
+   master_key: System.fetch_env!("MARIONETTEDB_MASTER_KEY"),
    host: [
      id: "db-a",
      hostname: "db-a.internal",
@@ -37,27 +37,27 @@ children = [
      canceller: [username: "vdb_cancel", password: cancel_password],
      reader: [username: "vdb_reader", password: reader_password]
    ],
-   audit: {VirtualDB.Audit.Ecto, MyApp.Repo},
-   export_destinations: %{local: {VirtualDB.Export.File, dir: "/var/lib/virtualdb/exports"}}}
+   audit: {MarionetteDB.Audit.Ecto, MyApp.Repo},
+   export_destinations: %{local: {MarionetteDB.Export.File, dir: "/var/lib/marionettedb/exports"}}}
 ]
 
-context = VirtualDB.Context.new(MyApp.VDB, tenant_id: "acme")
-{:ok, db} = VirtualDB.open(context, "thread-123", create: true)
+context = MarionetteDB.Context.new(MyApp.MDB, tenant_id: "acme")
+{:ok, db} = MarionetteDB.open(context, "thread-123", create: true)
 
-{:ok, _} = VirtualDB.query(db, context, "CREATE TABLE memories (id BIGINT PRIMARY KEY AUTO_INCREMENT, content TEXT)")
-{:ok, _} = VirtualDB.query(db, context, "INSERT INTO memories (content) VALUES (?)", ["Example"])
-{:ok, result} = VirtualDB.query(db, context, "SELECT id, content FROM memories LIMIT ?", [100])
+{:ok, _} = MarionetteDB.query(db, context, "CREATE TABLE memories (id BIGINT PRIMARY KEY AUTO_INCREMENT, content TEXT)")
+{:ok, _} = MarionetteDB.query(db, context, "INSERT INTO memories (content) VALUES (?)", ["Example"])
+{:ok, result} = MarionetteDB.query(db, context, "SELECT id, content FROM memories LIMIT ?", [100])
 
 {:ok, [_, count]} =
-  VirtualDB.transaction(db, context, [
+  MarionetteDB.transaction(db, context, [
     {"INSERT INTO memories (content) VALUES (?)", ["Another"]},
     {"SELECT COUNT(*) FROM memories", []}
   ])
 
-{:ok, schema} = VirtualDB.describe(db, context)
+{:ok, schema} = MarionetteDB.describe(db, context)
 ```
 
-Every call returns `{:ok, value}` or `{:error, %VirtualDB.Error{category: ..., message: ...}}`. The message is safe to show to an agent.
+Every call returns `{:ok, value}` or `{:error, %MarionetteDB.Error{category: ..., message: ...}}`. The message is safe to show to an agent.
 
 ## What is implemented
 
@@ -80,27 +80,27 @@ Every call returns `{:ok, value}` or `{:error, %VirtualDB.Error{category: ..., m
 Administrative calls take a separate context with three independent capabilities.
 
 ```elixir
-admin = VirtualDB.Admin.Context.new(MyApp.VDB,
+admin = MarionetteDB.Admin.Context.new(MyApp.MDB,
   principal: "alice@example.com",
   capabilities: [:inventory, :read_content, :operate])
 
-{:ok, %{databases: page, next: cursor}} = VirtualDB.Admin.list(admin, state: :ready, limit: 100)
-{:ok, stats} = VirtualDB.Admin.stats(admin, id)
-{:ok, schema} = VirtualDB.Admin.describe(admin, id)
+{:ok, %{databases: page, next: cursor}} = MarionetteDB.Admin.list(admin, state: :ready, limit: 100)
+{:ok, stats} = MarionetteDB.Admin.stats(admin, id)
+{:ok, schema} = MarionetteDB.Admin.describe(admin, id)
 
 # Read-only SQL as the reader account. {{name}} is replaced by a database's physical name.
 {:ok, result} =
-  VirtualDB.Admin.query(admin,
+  MarionetteDB.Admin.query(admin,
     "SELECT a.content, b.content FROM {{a}}.memories a JOIN {{b}}.memories b USING (id)",
     [], databases: %{"a" => id_a, "b" => id_b})
 
-{:ok, _} = VirtualDB.Admin.suspend(admin, id)
-{:ok, _} = VirtualDB.Admin.resume(admin, id)
-{:ok, %{location: path}} = VirtualDB.Admin.export(admin, id, :local)
-{:ok, _} = VirtualDB.Admin.delete(admin, id, confirmation: "thread-123")   # the database's key
-{:ok, _} = VirtualDB.Admin.restore(admin, id)                              # within the retention period
-{:ok, findings} = VirtualDB.Admin.reconcile(admin)
-{:ok, _} = VirtualDB.Admin.rotate_credentials(admin, id)                   # a new password for one database
+{:ok, _} = MarionetteDB.Admin.suspend(admin, id)
+{:ok, _} = MarionetteDB.Admin.resume(admin, id)
+{:ok, %{location: path}} = MarionetteDB.Admin.export(admin, id, :local)
+{:ok, _} = MarionetteDB.Admin.delete(admin, id, confirmation: "thread-123")   # the database's key
+{:ok, _} = MarionetteDB.Admin.restore(admin, id)                              # within the retention period
+{:ok, findings} = MarionetteDB.Admin.reconcile(admin)
+{:ok, _} = MarionetteDB.Admin.rotate_credentials(admin, id)                   # a new password for one database
 ```
 
 | Capability | Allows |
@@ -111,7 +111,7 @@ admin = VirtualDB.Admin.Context.new(MyApp.VDB,
 
 **Deletion** keeps the data for `deletion_retention_ms` (7 days by default). `restore/2` returns the database suspended. After the period a background worker drops the database and account. Deleted data remains in host backups until those expire.
 
-**Credentials.** Tenant passwords are derived from the master key and never stored. `rotate_credentials/2` gives one database a new password and ends its open sessions. To replace the master key, start every node with the new key as `:master_key` and the old one in `:previous_master_keys`, call `VirtualDB.Admin.rotate_outdated/2` until it reports `remaining: false` (about 10 ms per database; it can be stopped and resumed), then remove the old key. Each record names the key that made its password, so a node that lacks that key answers `:unavailable` rather than guessing.
+**Credentials.** Tenant passwords are derived from the master key and never stored. `rotate_credentials/2` gives one database a new password and ends its open sessions. To replace the master key, start every node with the new key as `:master_key` and the old one in `:previous_master_keys`, call `MarionetteDB.Admin.rotate_outdated/2` until it reports `remaining: false` (about 10 ms per database; it can be stopped and resumed), then remove the old key. Each record names the key that made its password, so a node that lacks that key answers `:unavailable` rather than guessing.
 
 **Background work.** Each instance runs a worker that purges expired deletions and measures sizes every `maintenance_interval_ms` (60 seconds) and reconciles every `reconcile_interval_ms` (10 minutes). Set either to `nil` to turn it off. Every node may run one.
 
@@ -127,7 +127,7 @@ Binary values are written as hex, twice their size. The export result includes `
 
 ## Storage host requirements
 
-MariaDB 12.3 LTS, dedicated to tenant data. `VirtualDB` checks these at start and refuses to run otherwise:
+MariaDB 12.3 LTS, dedicated to tenant data. `MarionetteDB` checks these at start and refuses to run otherwise:
 
 ```ini
 enforce_storage_engine          = InnoDB
@@ -138,7 +138,7 @@ max_tmp_total_space_usage       = 2147483648
 # sql_mode must keep STRICT_TRANS_TABLES and must not add ANSI_QUOTES or NO_BACKSLASH_ESCAPES
 ```
 
-Also set per-session defaults (`max_session_mem_used`, `max_tmp_session_space_usage`, `max_recursive_iterations`); see [test/support/my.cnf](test/support/my.cnf).
+Also set per-session defaults (`max_session_mem_used`, `max_tmp_session_space_usage`, `max_recursive_iterations`); see [test/support/my.cnf](https://github.com/jtippett/marionettedb/blob/main/test/support/my.cnf).
 
 Three service accounts are used. The provisioning account is equivalent to root on the host; protect it accordingly. The reader is optional and only needed for admin inspection, admin SQL and export; it must not have global `SELECT`.
 
@@ -160,7 +160,7 @@ GRANT CONNECTION ADMIN ON *.* TO 'vdb_cancel'@'<gateway>';
 
 ## When things fail
 
-Every call returns `{:ok, value}` or `{:error, %VirtualDB.Error{}}`; none raises because a dependency is down.
+Every call returns `{:ok, value}` or `{:error, %MarionetteDB.Error{}}`; none raises because a dependency is down.
 
 | Failure | What callers see | What happens next |
 |---|---|---|
@@ -173,11 +173,11 @@ Every call returns `{:ok, value}` or `{:error, %VirtualDB.Error{}}`; none raises
 | The calling process is killed mid-statement | (no caller) | The server session is ended at once |
 | A worker dies while creating or purging a database | `:unavailable` for that call | The next `open/3` with `create: true` finishes a creation; the maintenance worker finishes a purge |
 
-These are tested by breaking the connection at every point of a write, a transaction, a schema change, a creation and a purge in turn ([test/fault_test.exs](test/fault_test.exs)).
+These are tested by breaking the connection at every point of a write, a transaction, a schema change, a creation and a purge in turn ([test/fault_test.exs](https://github.com/jtippett/marionettedb/blob/main/test/fault_test.exs)).
 
 ## Registry
 
-With Ecto, add a migration that calls `VirtualDB.Registry.Ecto.Migration.up/0` and `VirtualDB.Audit.Ecto.Migration.up/0`, and configure `registry: {VirtualDB.Registry.Ecto, MyApp.Repo}` and `audit: {VirtualDB.Audit.Ecto, MyApp.Repo}`. Without an `:audit` option, audit entries are only emitted as telemetry events and nothing is kept. The registry belongs in the application's own database, not on the tenant storage host.
+With Ecto, add a migration that calls `MarionetteDB.Registry.Ecto.Migration.up/0` and `MarionetteDB.Audit.Ecto.Migration.up/0`, and configure `registry: {MarionetteDB.Registry.Ecto, MyApp.Repo}` and `audit: {MarionetteDB.Audit.Ecto, MyApp.Repo}`. Without an `:audit` option, audit entries are only emitted as telemetry events and nothing is kept. The registry belongs in the application's own database, not on the tenant storage host.
 
 ## Running the tests
 
@@ -189,26 +189,26 @@ mix test
 FUZZ_CANDIDATES=100000 mix test test/filter_fuzz_test.exs   # the long fuzz run
 ```
 
-`db.sh` generates a private certificate authority and a server certificate for `localhost` on first use, so the suite connects with verified TLS. The capacity benchmark is in [bench/](bench/); its results are in [bench/RESULTS.md](bench/RESULTS.md).
+`db.sh` generates a private certificate authority and a server certificate for `localhost` on first use, so the suite connects with verified TLS. The capacity benchmark is in [bench/](https://github.com/jtippett/marionettedb/tree/main/bench); its results are in [bench/RESULTS.md](https://github.com/jtippett/marionettedb/blob/main/bench/RESULTS.md).
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `lib/virtualdb.ex` | Public API |
-| `lib/virtualdb/filter.ex` | Statement filter |
-| `lib/virtualdb/executor.ex` | Deadlines, cancellation, outcome classification |
-| `lib/virtualdb/provisioner.ex` | Creation saga and repair |
-| `lib/virtualdb/adapter/mariadb.ex` | Provisioning, locking, cancellation and execution SQL |
-| `lib/virtualdb/adapter/mariadb/conn.ex` | The only module that uses `MyXQL.Client` |
-| `lib/virtualdb/adapter/mariadb/dump.ex` | The streaming exporter |
-| `lib/virtualdb/registry/` | Registry implementations |
-| `lib/virtualdb/admin.ex` | Administrative API |
-| `lib/virtualdb/lifecycle.ex` | Suspend, resume, delete, restore, purge |
-| `lib/virtualdb/rotation.ex` | Password and master-key rotation |
-| `lib/virtualdb/reconciler.ex` | Registry and host comparison and repair |
-| `lib/virtualdb/maintenance.ex` | Background worker |
-| `lib/virtualdb/audit.ex`, `lib/virtualdb/export.ex` | Audit sinks and export destinations |
+| `lib/marionettedb.ex` | Public API |
+| `lib/marionettedb/filter.ex` | Statement filter |
+| `lib/marionettedb/executor.ex` | Deadlines, cancellation, outcome classification |
+| `lib/marionettedb/provisioner.ex` | Creation saga and repair |
+| `lib/marionettedb/adapter/mariadb.ex` | Provisioning, locking, cancellation and execution SQL |
+| `lib/marionettedb/adapter/mariadb/conn.ex` | The only module that uses `MyXQL.Client` |
+| `lib/marionettedb/adapter/mariadb/dump.ex` | The streaming exporter |
+| `lib/marionettedb/registry/` | Registry implementations |
+| `lib/marionettedb/admin.ex` | Administrative API |
+| `lib/marionettedb/lifecycle.ex` | Suspend, resume, delete, restore, purge |
+| `lib/marionettedb/rotation.ex` | Password and master-key rotation |
+| `lib/marionettedb/reconciler.ex` | Registry and host comparison and repair |
+| `lib/marionettedb/maintenance.ex` | Background worker |
+| `lib/marionettedb/audit.ex`, `lib/marionettedb/export.ex` | Audit sinks and export destinations |
 | `examples/quickstart/` | A runnable tour against a throwaway server |
-| `bench/` | The capacity benchmark and its [results](bench/RESULTS.md) |
-| `spike/` | The engine spike: harness, raw results and [summary](spike/RESULTS.md) |
+| `bench/` | The capacity benchmark and its [results](https://github.com/jtippett/marionettedb/blob/main/bench/RESULTS.md) |
+| `spike/` | The engine spike: harness, raw results and [summary](https://github.com/jtippett/marionettedb/blob/main/spike/RESULTS.md) |

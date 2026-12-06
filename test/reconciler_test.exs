@@ -1,9 +1,9 @@
-defmodule VirtualDB.ReconcilerTest do
+defmodule MarionetteDB.ReconcilerTest do
   use ExUnit.Case, async: false
 
-  import VirtualDB.TestSupport
-  alias VirtualDB.{Admin, Context, Credentials, Error, Instance, Reconciler}
-  alias VirtualDB.Registry.Record
+  import MarionetteDB.TestSupport
+  alias MarionetteDB.{Admin, Context, Credentials, Error, Instance, Reconciler}
+  alias MarionetteDB.Registry.Record
 
   setup do
     ctx = Context.new(VDB.Test, tenant_id: unique("tenant"))
@@ -12,9 +12,9 @@ defmodule VirtualDB.ReconcilerTest do
   end
 
   defp ready(ctx, key \\ "db") do
-    {:ok, db} = VirtualDB.open(ctx, key, create: true)
-    {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE t (id INT PRIMARY KEY)")
-    {:ok, _} = VirtualDB.query(db, ctx, "INSERT INTO t VALUES (1)")
+    {:ok, db} = MarionetteDB.open(ctx, key, create: true)
+    {:ok, _} = MarionetteDB.query(db, ctx, "CREATE TABLE t (id INT PRIMARY KEY)")
+    {:ok, _} = MarionetteDB.query(db, ctx, "INSERT INTO t VALUES (1)")
     {db, record(VDB.Test, db).physical_name}
   end
 
@@ -59,16 +59,16 @@ defmodule VirtualDB.ReconcilerTest do
     test "a worker that died before creating anything", c do
       record = insert_record(c.instance, c.ctx, "early", %{})
       assert findings(c.instance, record.physical_name) == [stalled_provisioning: :repaired]
-      {:ok, db} = VirtualDB.open(c.ctx, "early")
-      assert {:ok, _} = VirtualDB.query(db, c.ctx, "CREATE TABLE ok (id INT)")
+      {:ok, db} = MarionetteDB.open(c.ctx, "early")
+      assert {:ok, _} = MarionetteDB.query(db, c.ctx, "CREATE TABLE ok (id INT)")
     end
 
     test "a worker that died after creating the database but before the account", c do
       record = insert_record(c.instance, c.ctx, "midway", %{})
       root!("CREATE DATABASE `#{record.physical_name}`")
       assert findings(c.instance, record.physical_name) == [stalled_provisioning: :repaired]
-      {:ok, db} = VirtualDB.open(c.ctx, "midway")
-      assert {:ok, %{rows: [[1]]}} = VirtualDB.query(db, c.ctx, "SELECT 1")
+      {:ok, db} = MarionetteDB.open(c.ctx, "midway")
+      assert {:ok, %{rows: [[1]]}} = MarionetteDB.query(db, c.ctx, "SELECT 1")
     end
 
     test "a worker that died after creating everything but before publishing", c do
@@ -76,7 +76,7 @@ defmodule VirtualDB.ReconcilerTest do
       secret = elem(Instance.secret(c.instance, record), 1)
       :ok = c.instance.adapter.provision(c.instance.host, record.physical_name, secret, 30)
       assert findings(c.instance, record.physical_name) == [stalled_provisioning: :repaired]
-      assert {:ok, _} = VirtualDB.open(c.ctx, "late")
+      assert {:ok, _} = MarionetteDB.open(c.ctx, "late")
     end
 
     test "creation that is merely in progress is left alone", c do
@@ -123,11 +123,11 @@ defmodule VirtualDB.ReconcilerTest do
       {db, name} = ready(c.ctx)
       root!("DROP DATABASE `#{name}`")
       assert findings(c.instance, name) == [missing_database: :repaired]
-      assert {:error, %Error{code: 1146}} = VirtualDB.query(db, c.ctx, "SELECT * FROM t")
+      assert {:error, %Error{code: 1146}} = MarionetteDB.query(db, c.ctx, "SELECT * FROM t")
 
       root!("DROP USER '#{name}'@'%'")
       assert findings(c.instance, name) == [missing_account: :repaired]
-      assert {:ok, _} = VirtualDB.query(db, c.ctx, "SELECT 1")
+      assert {:ok, _} = MarionetteDB.query(db, c.ctx, "SELECT 1")
       assert findings(c.instance, name) == []
     end
 
@@ -145,10 +145,12 @@ defmodule VirtualDB.ReconcilerTest do
       root!("ALTER USER '#{name}'@'%' WITH MAX_USER_CONNECTIONS 50")
       assert findings(c.instance, name) == [account_drift: :repaired]
 
-      root!("GRANT SELECT ON `virtualdb_registry_test`.* TO '#{name}'@'%'")
+      root!("GRANT SELECT ON `marionettedb_registry_test`.* TO '#{name}'@'%'")
       assert findings(c.instance, name) == [account_drift: :repaired]
       assert findings(c.instance, name) == []
-      assert {:ok, %{rows: [[1]]}} = VirtualDB.query(db, c.ctx, "SELECT * FROM t"), "data survives the reset"
+
+      assert {:ok, %{rows: [[1]]}} = MarionetteDB.query(db, c.ctx, "SELECT * FROM t"),
+             "data survives the reset"
     end
 
     test "a changed default character set is reset", c do
@@ -162,7 +164,7 @@ defmodule VirtualDB.ReconcilerTest do
       {db, name} = ready(c.ctx)
       root!("ALTER USER '#{name}'@'%' ACCOUNT LOCK")
       assert findings(c.instance, name) == [lock_mismatch: :repaired]
-      assert {:ok, _} = VirtualDB.query(db, c.ctx, "SELECT 1")
+      assert {:ok, _} = MarionetteDB.query(db, c.ctx, "SELECT 1")
 
       {:ok, _} = Admin.suspend(c.admin, db.id)
       root!("ALTER USER '#{name}'@'%' ACCOUNT UNLOCK")
@@ -193,7 +195,7 @@ defmodule VirtualDB.ReconcilerTest do
     test "a prepared XA transaction left by a tenant is rolled back", c do
       {db, _name} = ready(c.ctx)
       {:ok, conn} = direct(VDB.Test, db)
-      alias VirtualDB.Adapter.MariaDB.Conn
+      alias MarionetteDB.Adapter.MariaDB.Conn
 
       for sql <- ["XA START 'stray'", "INSERT INTO t VALUES (2)", "XA END 'stray'", "XA PREPARE 'stray'"],
           do: {:ok, _} = Conn.command(conn, sql)
@@ -204,7 +206,7 @@ defmodule VirtualDB.ReconcilerTest do
       {:ok, all} = Admin.reconcile(c.admin)
       assert %{kind: :prepared_xa, action: :repaired} in Enum.map(all, &Map.take(&1, [:kind, :action]))
       assert %{rows: []} = root!("XA RECOVER")
-      assert {:ok, %{rows: [[1]]}} = VirtualDB.query(db, c.ctx, "SELECT COUNT(*) FROM t")
+      assert {:ok, %{rows: [[1]]}} = MarionetteDB.query(db, c.ctx, "SELECT COUNT(*) FROM t")
     end
   end
 end

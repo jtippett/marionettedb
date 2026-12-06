@@ -1,4 +1,4 @@
-defmodule VirtualDB.TestSupport.FaultProxy do
+defmodule MarionetteDB.TestSupport.FaultProxy do
   @moduledoc """
   A TCP proxy in front of the test server that can break a connection at a
   chosen point. The gateway talks TLS through it, so it cannot read commands;

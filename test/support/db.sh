@@ -4,7 +4,7 @@
 #        test/support/db.sh fresh  (recreate with empty data)
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-name=virtualdb-test
+name=marionettedb-test
 if [ "${1:-}" = "fresh" ]; then docker rm -f "$name" >/dev/null 2>&1 || true; fi
 
 # A private certificate authority and a server certificate for "localhost", so the
@@ -14,7 +14,7 @@ if [ ! -f "$tls/server-cert.pem" ]; then
   docker rm -f "$name" >/dev/null 2>&1 || true
   mkdir -p "$tls"
   for ca in ca other-ca; do
-    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=VirtualDB test $ca" \
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=MarionetteDB test $ca" \
       -keyout "$tls/$ca-key.pem" -out "$tls/$ca.pem" >/dev/null 2>&1
   done
   openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" \
@@ -28,14 +28,14 @@ if ! docker ps --format '{{.Names}}' | grep -qx "$name"; then
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker run -d --name "$name" -p 127.0.0.1:3307:3306 \
     -e MARIADB_ROOT_PASSWORD=test-root -e MARIADB_ROOT_HOST=% \
-    -v "$here/my.cnf":/etc/mysql/conf.d/virtualdb.cnf:ro \
+    -v "$here/my.cnf":/etc/mysql/conf.d/marionettedb.cnf:ro \
     -v "$tls":/etc/mysql/tls:ro \
     mariadb:12.3.4 >/dev/null
 fi
 for _ in $(seq 1 120); do
   if docker exec "$name" mariadb -h127.0.0.1 -uroot -ptest-root -e 'select 1' >/dev/null 2>&1; then
     docker exec "$name" mariadb -h127.0.0.1 -uroot -ptest-root -e "
-      CREATE DATABASE IF NOT EXISTS virtualdb_registry_test;
+      CREATE DATABASE IF NOT EXISTS marionettedb_registry_test;
       CREATE USER IF NOT EXISTS 'vdb_prov'@'%' IDENTIFIED BY 'prov-pw' REQUIRE SSL;
       GRANT CREATE USER, CONNECTION ADMIN ON *.* TO 'vdb_prov'@'%';
       GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX ON \`vdb%\`.* TO 'vdb_prov'@'%' WITH GRANT OPTION;

@@ -1,7 +1,7 @@
-# VirtualDB capacity benchmark — results
+# MarionetteDB capacity benchmark — results
 
 **Date:** 2026-12-06
-**What was driven:** the library itself (`VirtualDB.open/3`, `query/5`, `transaction/4`, the admin API), not raw driver calls as in the [spike](../spike/RESULTS.md).
+**What was driven:** the library itself (`MarionetteDB.open/3`, `query/5`, `transaction/4`, the admin API), not raw driver calls as in the [spike](../spike/RESULTS.md).
 **Machine:** `ryzen.local`, 16 cores, 32 GB RAM, SSD, Ubuntu 26.04. MariaDB 12.3.4 in rootless podman with host networking, 4 GB buffer pool. The gateway ran on the same machine and shared its 16 cores, over loopback with TLS.
 **State of the server:** 52,000 databases and accounts: the 50,000 left by the spike (10 small tables each) plus 2,000 created through the library for this run (10 tables and 20 rows each). The registry was a database on the same server.
 
@@ -19,7 +19,7 @@ Raw output is in [results/](results/). One run each, short durations: a measurem
 
 ## 1. Provisioning
 
-Script: `scripts/01_provision.exs`. 2,000 databases created through `VirtualDB.open/3`, 8 at a time, on a server already holding 50,000.
+Script: `scripts/01_provision.exs`. 2,000 databases created through `MarionetteDB.open/3`, 8 at a time, on a server already holding 50,000.
 
 | | p50 | p95 | p99 | Rate |
 |---|---:|---:|---:|---:|

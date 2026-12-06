@@ -1,20 +1,22 @@
-defmodule VirtualDB.MixProject do
+defmodule MarionetteDB.MixProject do
   use Mix.Project
 
   @version "0.1.0"
+  @source_url "https://github.com/jtippett/marionettedb"
 
   def project do
     [
-      app: :virtualdb,
+      app: :marionettedb,
       version: @version,
       elixir: "~> 1.17",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
-      name: "VirtualDB",
+      name: "MarionetteDB",
       description:
         "Private, persistent SQL databases on a shared MariaDB server: one real database and one " <>
           "restricted account per key, for example one per AI agent conversation.",
+      source_url: @source_url,
       package: package(),
       docs: docs()
     ]
@@ -38,9 +40,8 @@ defmodule VirtualDB.MixProject do
   defp package do
     [
       files: ~w(lib mix.exs README.md CHANGELOG.md LICENSE* examples/quickstart),
-      # licenses: and links: are set once the licence and repository are decided.
-      licenses: [],
-      links: %{}
+      licenses: ["MIT"],
+      links: %{"GitHub" => @source_url, "Changelog" => "#{@source_url}/blob/main/CHANGELOG.md"}
     ]
   end
 
@@ -48,13 +49,24 @@ defmodule VirtualDB.MixProject do
     [
       main: "readme",
       source_ref: "v#{@version}",
-      extras: ["README.md", "CHANGELOG.md"],
+      extras: ["README.md", "CHANGELOG.md", "LICENSE"],
       groups_for_modules: [
-        "Agent API": [VirtualDB, VirtualDB.Context, VirtualDB.Handle, VirtualDB.Result, VirtualDB.Error],
-        Administration: [VirtualDB.Admin, VirtualDB.Admin.Context, VirtualDB.Reconciler, VirtualDB.Export],
-        Configuration: [VirtualDB.Host, VirtualDB.Policy, VirtualDB.Credentials, VirtualDB.Filter],
-        "Registry and audit": ~r/VirtualDB\.(Registry|Audit)/,
-        Extension: [VirtualDB.Export.File, VirtualDB.Adapter.MariaDB, VirtualDB.Adapter.MariaDB.Conn]
+        "Agent API": [
+          MarionetteDB,
+          MarionetteDB.Context,
+          MarionetteDB.Handle,
+          MarionetteDB.Result,
+          MarionetteDB.Error
+        ],
+        Administration: [
+          MarionetteDB.Admin,
+          MarionetteDB.Admin.Context,
+          MarionetteDB.Reconciler,
+          MarionetteDB.Export
+        ],
+        Configuration: [MarionetteDB.Host, MarionetteDB.Policy, MarionetteDB.Credentials, MarionetteDB.Filter],
+        "Registry and audit": ~r/MarionetteDB\.(Registry|Audit)/,
+        Extension: [MarionetteDB.Export.File, MarionetteDB.Adapter.MariaDB, MarionetteDB.Adapter.MariaDB.Conn]
       ]
     ]
   end

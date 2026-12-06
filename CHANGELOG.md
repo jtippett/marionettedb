@@ -4,8 +4,8 @@
 
 First release. For trying out, not for production.
 
-- One MariaDB database and one restricted account per key, created on demand by `VirtualDB.open/3`.
-- `VirtualDB.query/5`, `transaction/4` and `describe/2`: prepared statements only, one short-lived connection per request, deadlines with server-side cancellation, and results bounded by rows and bytes.
+- One MariaDB database and one restricted account per key, created on demand by `MarionetteDB.open/3`.
+- `MarionetteDB.query/5`, `transaction/4` and `describe/2`: prepared statements only, one short-lived connection per request, deadlines with server-side cancellation, and results bounded by rows and bytes.
 - A statement filter for what grants cannot block, fuzzed against the real server.
 - Soft quotas on size and table count.
 - Administration: inventory, schema inspection, read-only SQL across databases, suspend, resume, delete with a retention period, restore, export, and a reconciler.

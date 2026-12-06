@@ -1,17 +1,17 @@
 # Request latency through the gateway at increasing numbers of concurrently active databases.
 import Bench
-alias VirtualDB.Adapter.MariaDB.Conn
+alias MarionetteDB.Adapter.MariaDB.Conn
 start()
 seconds = String.to_integer(System.get_env("SECONDS", "15"))
 all = tenants(1000)
-instance = VirtualDB.Instance.fetch!(instance())
-read = fn {ctx, db} -> VirtualDB.query(db, ctx, "SELECT id, k, body FROM t1 WHERE k = ?", ["a"]) end
-write = fn {ctx, db} -> VirtualDB.query(db, ctx, "INSERT INTO t2 (k, body) VALUES (?, ?)", ["n", "latency test"]) end
+instance = MarionetteDB.Instance.fetch!(instance())
+read = fn {ctx, db} -> MarionetteDB.query(db, ctx, "SELECT id, k, body FROM t1 WHERE k = ?", ["a"]) end
+write = fn {ctx, db} -> MarionetteDB.query(db, ctx, "INSERT INTO t2 (k, body) VALUES (?, ?)", ["n", "latency test"]) end
 
 # The same read with no gateway: log in as the tenant, prepare, execute, fetch, close.
 raw = fn {_ctx, db} ->
-  {:ok, record} = VirtualDB.Instance.registry(instance, :fetch_by_id, [db.id])
-  secret = elem(VirtualDB.Instance.secret(instance, record), 1)
+  {:ok, record} = MarionetteDB.Instance.registry(instance, :fetch_by_id, [db.id])
+  secret = elem(MarionetteDB.Instance.secret(instance, record), 1)
 
   fn _ ->
     case Conn.connect(instance.host, record.physical_name, secret, record.physical_name) do
@@ -27,8 +27,8 @@ raw = fn {_ctx, db} ->
 end
 
 connect_only = fn {_ctx, db} ->
-  {:ok, record} = VirtualDB.Instance.registry(instance, :fetch_by_id, [db.id])
-  secret = elem(VirtualDB.Instance.secret(instance, record), 1)
+  {:ok, record} = MarionetteDB.Instance.registry(instance, :fetch_by_id, [db.id])
+  secret = elem(MarionetteDB.Instance.secret(instance, record), 1)
 
   fn _ ->
     with {:ok, conn} <- Conn.connect(instance.host, record.physical_name, secret, record.physical_name) do

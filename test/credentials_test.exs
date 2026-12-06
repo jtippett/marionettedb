@@ -1,6 +1,6 @@
-defmodule VirtualDB.CredentialsTest do
+defmodule MarionetteDB.CredentialsTest do
   use ExUnit.Case, async: true
-  alias VirtualDB.Credentials
+  alias MarionetteDB.Credentials
 
   @key String.duplicate("k", 32)
 
@@ -30,8 +30,8 @@ defmodule VirtualDB.CredentialsTest do
   end
 
   test "secrets and keys do not appear when structs are inspected" do
-    host = VirtualDB.Host.new(VirtualDB.TestSupport.host_opts())
+    host = MarionetteDB.Host.new(MarionetteDB.TestSupport.host_opts())
     refute inspect(host) =~ "prov-pw"
-    refute inspect(VirtualDB.Instance.fetch!(VDB.Test)) =~ VirtualDB.TestSupport.master_key()
+    refute inspect(MarionetteDB.Instance.fetch!(VDB.Test)) =~ MarionetteDB.TestSupport.master_key()
   end
 end

@@ -1,37 +1,37 @@
-alias VirtualDB.TestSupport
+alias MarionetteDB.TestSupport
 
 # The suite needs a real MariaDB: run test/support/db.sh first.
 {:ok, _} =
-  VirtualDB.TestRepo.start_link(
+  MarionetteDB.TestRepo.start_link(
     hostname: "localhost",
-    ssl: [cacertfile: VirtualDB.TestSupport.tls_file("ca.pem")],
+    ssl: [cacertfile: MarionetteDB.TestSupport.tls_file("ca.pem")],
     port: 3307,
     username: "root",
     password: "test-root",
-    database: "virtualdb_registry_test",
+    database: "marionettedb_registry_test",
     pool_size: 5,
     log: false
   )
 
-VirtualDB.TestRepo.query!("DROP TABLE IF EXISTS virtualdb_databases")
-VirtualDB.TestRepo.query!("DROP TABLE IF EXISTS virtualdb_audit")
-VirtualDB.TestRepo.query!("DROP TABLE IF EXISTS schema_migrations")
-Ecto.Migrator.up(VirtualDB.TestRepo, 1, VirtualDB.TestRepo.CreateRegistry, log: false)
-Ecto.Migrator.up(VirtualDB.TestRepo, 2, VirtualDB.TestRepo.CreateAudit, log: false)
+MarionetteDB.TestRepo.query!("DROP TABLE IF EXISTS marionettedb_databases")
+MarionetteDB.TestRepo.query!("DROP TABLE IF EXISTS marionettedb_audit")
+MarionetteDB.TestRepo.query!("DROP TABLE IF EXISTS schema_migrations")
+Ecto.Migrator.up(MarionetteDB.TestRepo, 1, MarionetteDB.TestRepo.CreateRegistry, log: false)
+Ecto.Migrator.up(MarionetteDB.TestRepo, 2, MarionetteDB.TestRepo.CreateAudit, log: false)
 File.rm_rf!(TestSupport.export_dir())
 
-{:ok, memory} = VirtualDB.Registry.Memory.start_link()
-{:ok, _} = VirtualDB.Audit.Memory.start_link(name: VDB.TightAudit)
+{:ok, memory} = MarionetteDB.Registry.Memory.start_link()
+{:ok, _} = MarionetteDB.Audit.Memory.start_link(name: VDB.TightAudit)
 
 # Main instance: default policy, Ecto registry.
 {:ok, _} =
-  VirtualDB.start_link(
+  MarionetteDB.start_link(
     name: VDB.Test,
-    registry: {VirtualDB.Registry.Ecto, VirtualDB.TestRepo},
+    registry: {MarionetteDB.Registry.Ecto, MarionetteDB.TestRepo},
     host: TestSupport.host_opts(),
     master_key: TestSupport.master_key(),
-    audit: {VirtualDB.Audit.Ecto, VirtualDB.TestRepo},
-    export_destinations: %{local: {VirtualDB.Export.File, dir: TestSupport.export_dir()}},
+    audit: {MarionetteDB.Audit.Ecto, MarionetteDB.TestRepo},
+    export_destinations: %{local: {MarionetteDB.Export.File, dir: TestSupport.export_dir()}},
     # Background work is driven explicitly by the tests.
     maintenance_interval_ms: nil
   )
@@ -39,22 +39,22 @@ File.rm_rf!(TestSupport.export_dir())
 # A second gateway node: the same registry, host and master key, its own cache.
 # Its audit sink always fails.
 {:ok, _} =
-  VirtualDB.start_link(
+  MarionetteDB.start_link(
     name: VDB.Node2,
-    registry: {VirtualDB.Registry.Ecto, VirtualDB.TestRepo},
+    registry: {MarionetteDB.Registry.Ecto, MarionetteDB.TestRepo},
     host: TestSupport.host_opts(),
     master_key: TestSupport.master_key(),
-    audit: {VirtualDB.TestSupport.FailingAudit, nil},
+    audit: {MarionetteDB.TestSupport.FailingAudit, nil},
     maintenance_interval_ms: nil
   )
 
 # Small soft quotas with the default action (restrict).
-{:ok, quota_registry} = VirtualDB.Registry.Memory.start_link()
+{:ok, quota_registry} = MarionetteDB.Registry.Memory.start_link()
 
 {:ok, _} =
-  VirtualDB.start_link(
+  MarionetteDB.start_link(
     name: VDB.Quota,
-    registry: {VirtualDB.Registry.Memory, quota_registry},
+    registry: {MarionetteDB.Registry.Memory, quota_registry},
     host: TestSupport.host_opts(),
     master_key: TestSupport.master_key(),
     policy: [max_database_bytes: 2 * 1_048_576, max_allocated_bytes: 16 * 1_048_576, max_tables: 3],
@@ -64,9 +64,9 @@ File.rm_rf!(TestSupport.export_dir())
 
 # Tight limits, to exercise deadlines and bounds quickly.
 {:ok, _} =
-  VirtualDB.start_link(
+  MarionetteDB.start_link(
     name: VDB.Tight,
-    registry: {VirtualDB.Registry.Memory, memory},
+    registry: {MarionetteDB.Registry.Memory, memory},
     host: TestSupport.host_opts(),
     master_key: TestSupport.master_key(),
     policy: [
@@ -83,7 +83,7 @@ File.rm_rf!(TestSupport.export_dir())
       admin_query_timeout_ms: 1_000,
       admin_max_rows: 50
     ],
-    audit: {VirtualDB.Audit.Memory, VDB.TightAudit},
+    audit: {MarionetteDB.Audit.Memory, VDB.TightAudit},
     maintenance_interval_ms: nil
   )
 
