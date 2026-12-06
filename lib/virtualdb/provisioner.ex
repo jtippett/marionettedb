@@ -1,0 +1,149 @@
+defmodule VirtualDB.Provisioner do
+  @moduledoc false
+  # Creates logical databases. The work is a saga across the registry and the
+  # storage host, which share no transaction: reserve a record, create the
+  # physical objects, verify, publish. Every step can be repeated safely.
+
+  alias VirtualDB.{Cache, Credentials, Error, Instance}
+  alias VirtualDB.Registry.Record
+
+  @poll_ms 50
+  @wait_ms 15_000
+  # A record still "provisioning" after this long is taken over by whoever is waiting.
+  @takeover_ms 10_000
+
+  @spec create(Instance.t(), String.t(), String.t()) :: {:ok, Record.t()} | {:error, Error.t()}
+  def create(%Instance{} = instance, tenant_id, key) do
+    limit = instance.policy.max_databases_per_tenant
+
+    if limit && Instance.registry(instance, :count_live, [tenant_id]) >= limit do
+      {:error,
+       Error.new(:quota_exceeded, "this tenant already has the maximum number of databases (#{limit})")}
+    else
+      record = %Record{
+        id: Base.encode16(:crypto.strong_rand_bytes(16), case: :lower),
+        tenant_id: tenant_id,
+        external_key: key,
+        host_id: instance.host.id,
+        physical_name: Credentials.new_physical_name(),
+        created_at: DateTime.utc_now()
+      }
+
+      case Instance.registry(instance, :insert, [record]) do
+        {:ok, record} -> build(instance, record)
+        {:error, :conflict} -> await(instance, tenant_id, key, System.monotonic_time(:millisecond) + @wait_ms)
+      end
+    end
+  end
+
+  @doc """
+  Restores the physical database and account of a ready record. Used when a
+  tenant has dropped its own database or changed its own password.
+  """
+  @spec repair(Instance.t(), Record.t()) :: :ok | {:error, Error.t()}
+  def repair(%Instance{} = instance, %Record{state: :ready} = record) do
+    case provision(instance, record) do
+      :ok ->
+        :telemetry.execute([:virtualdb, :repair], %{count: 1}, %{instance: instance.name})
+        :ok
+
+      {:error, _} ->
+        {:error, Error.new(:unavailable, "the database could not be repaired")}
+    end
+  end
+
+  defp build(instance, record) do
+    started = System.monotonic_time()
+
+    with :ok <- provision(instance, record),
+         :ok <-
+           instance.adapter.verify(instance.host, record.physical_name, Instance.secret(instance, record)),
+         {:ok, ready} <-
+           Instance.registry(instance, :update, [
+             record.id,
+             record.generation,
+             %{state: :ready, last_error: nil}
+           ]) do
+      :telemetry.execute([:virtualdb, :provision, :stop], %{duration: System.monotonic_time() - started}, %{
+        instance: instance.name
+      })
+
+      {:ok, Cache.put(instance, ready)}
+    else
+      {:error, :stale} ->
+        # Another worker took this record over. Use whatever it produced.
+        await(instance, record.tenant_id, record.external_key, System.monotonic_time(:millisecond) + @wait_ms)
+
+      {:error, reason} ->
+        # Leave the record in "provisioning" with a note. A later open/3 takes it over and retries.
+        _ =
+          Instance.registry(instance, :update, [record.id, record.generation, %{last_error: describe(reason)}])
+
+        :telemetry.execute([:virtualdb, :provision, :error], %{count: 1}, %{instance: instance.name})
+        {:error, Error.new(:unavailable, "the database could not be created; try again")}
+    end
+  end
+
+  defp provision(instance, record) do
+    policy = instance.policy
+    seconds = div(max(policy.query_timeout_ms, policy.transaction_timeout_ms), 1000) + 5
+
+    instance.adapter.provision(
+      instance.host,
+      record.physical_name,
+      Instance.secret(instance, record),
+      seconds
+    )
+  end
+
+  defp await(instance, tenant_id, key, deadline) do
+    case Instance.registry(instance, :fetch, [tenant_id, key]) do
+      {:ok, %Record{state: :ready} = record} ->
+        {:ok, Cache.put(instance, record)}
+
+      {:ok, %Record{state: :provisioning} = record} ->
+        age = DateTime.diff(DateTime.utc_now(), record.created_at, :millisecond)
+
+        cond do
+          age > @takeover_ms ->
+            take_over(instance, record, deadline)
+
+          System.monotonic_time(:millisecond) > deadline ->
+            {:error, Error.new(:unavailable, "the database is still being created")}
+
+          true ->
+            Process.sleep(@poll_ms)
+            await(instance, tenant_id, key, deadline)
+        end
+
+      {:ok, _other} ->
+        {:error, Error.new(:conflict, "a database with this key exists but is not available")}
+
+      :error ->
+        # It was deleted while we waited. Start again.
+        create(instance, tenant_id, key)
+    end
+  end
+
+  defp take_over(instance, record, deadline) do
+    # The compare-and-set makes exactly one waiter the new owner. created_at is
+    # refreshed so the others go back to waiting on this attempt.
+    case Instance.registry(instance, :update, [
+           record.id,
+           record.generation,
+           %{created_at: DateTime.utc_now()}
+         ]) do
+      {:ok, mine} ->
+        build(instance, mine)
+
+      {:error, :stale} ->
+        Process.sleep(@poll_ms)
+        await(instance, record.tenant_id, record.external_key, deadline)
+    end
+  end
+
+  defp describe({:engine, code, _message}), do: "storage host error #{code}"
+  defp describe({:network, _}), do: "storage host unreachable"
+  defp describe({:grants, _}), do: "unexpected grants on the tenant account"
+  defp describe(_), do: "provisioning failed"
+end

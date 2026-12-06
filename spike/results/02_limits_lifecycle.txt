@@ -1,0 +1,204 @@
+
+## 1. Retests: multi-statements, session overrides, XA, DATA DIRECTORY
+
+tenant A=vdb7ee2150a259ed3a21232f816
+  CREATE TABLE t (id INT PRIMARY KEY)                                                                              => OK affected=0 warnings=0
+  binary: INSERT 1; INSERT 2                                                                                       => ERR 1064 : You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'INSERT INTO t
+  SELECT COUNT(*) FROM t                                                                                           => OK rows=1 warnings=0 [[0]]
+  text via query_many: INSERT 3; INSERT 4 => OK MULTI 1 results
+  rows after text multi-statement (4 means both ran)                                                               => ?? {:caught, {:error, %DBConnection.ConnectionError{message: "bad return value: {:ok, %MyXQL.Query{name: \"\", cache: :reference, num_params: nil, ref: nil, statement: \"SELECT COUNT(*) FROM t\", statement_id: nil}, %MyXQL.Res" <> ..., severity: :error, reason: :error}}}
+
+13:19:19.287 [error] ** State machine #PID<0.200.0> terminating
+** Reason for termination ==
+** (DBConnection.ConnectionError) client #PID<0.95.0> (:erlang) stopped: ** (DBConnection.ConnectionError) bad return value: {:ok, %MyXQL.Query{name: "", cache: :reference, num_params: nil, ref: nil, statement: "SELECT COUNT(*) FROM t", statement_id: nil}, %MyXQL.Result{columns: nil, connection_id: 14, last_insert_id: 0, num_rows: 1, rows: nil, num_warnings: 0}, %MyXQL.Connection{client: %MyXQL.Client{sock: {:ssl, {:sslsocket, #Port<0.7>, #PID<0.203.0>, #PID<0.202.0>, :gen_tcp, :tls_gen_connection, #Reference<0.2087060526.3504209923.164406>, :undefined}}, connection_id: 14}, cursors: %{}, disconnect_on_error_codes: [1461], ping_timeout: 15000, prepare: :named, queries: #Reference<0.2087060526.3504209921.167432>, transaction_status: :idle, last_ref: nil}}
+    (db_connection 2.10.3) lib/db_connection.ex:1435: DBConnection.handle_common_result/3
+    (db_connection 2.10.3) lib/db_connection.ex:1549: DBConnection.run_prepare/4
+    (db_connection 2.10.3) lib/db_connection.ex:1561: DBConnection.run_prepare_execute/5
+    (db_connection 2.10.3) lib/db_connection.ex:1619: DBConnection.run_with_retries/5
+    (db_connection 2.10.3) lib/db_connection.ex:821: DBConnection.parsed_prepare_execute/5
+    (db_connection 2.10.3) lib/db_connection.ex:813: DBConnection.prepare_execute/4
+    (myxql 0.9.0) lib/myxql.ex:354: MyXQL.do_query/4
+    (spike 0.0.1) lib/spike.ex:82: Spike.probe/4
+
+
+
+13:19:19.289 [error] :gen_statem #PID<0.200.0> terminating
+** (stop) an exception was raised:
+    ** (DBConnection.ConnectionError) client #PID<0.95.0> (:erlang) stopped: ** (DBConnection.ConnectionError) bad return value: {:ok, %MyXQL.Query{name: "", cache: :reference, num_params: nil, ref: nil, statement: "SELECT COUNT(*) FROM t", statement_id: nil}, %MyXQL.Result{columns: nil, connection_id: 14, last_insert_id: 0, num_rows: 1, rows: nil, num_warnings: 0}, %MyXQL.Connection{client: %MyXQL.Client{sock: {:ssl, {:sslsocket, #Port<0.7>, #PID<0.203.0>, #PID<0.202.0>, :gen_tcp, :tls_gen_connection, #Reference<0.2087060526.3504209923.164406>, :undefined}}, connection_id: 14}, cursors: %{}, disconnect_on_error_codes: [1461], ping_timeout: 15000, prepare: :named, queries: #Reference<0.2087060526.3504209921.167432>, transaction_status: :idle, last_ref: nil}}
+    (db_connection 2.10.3) lib/db_connection.ex:1435: DBConnection.handle_common_result/3
+    (db_connection 2.10.3) lib/db_connection.ex:1549: DBConnection.run_prepare/4
+    (db_connection 2.10.3) lib/db_connection.ex:1561: DBConnection.run_prepare_execute/5
+    (db_connection 2.10.3) lib/db_connection.ex:1619: DBConnection.run_with_retries/5
+    (db_connection 2.10.3) lib/db_connection.ex:821: DBConnection.parsed_prepare_execute/5
+    (db_connection 2.10.3) lib/db_connection.ex:813: DBConnection.prepare_execute/4
+    (myxql 0.9.0) lib/myxql.ex:354: MyXQL.do_query/4
+    (spike 0.0.1) lib/spike.ex:82: Spike.probe/4
+
+        (db_connection 2.10.3) lib/db_connection/connection.ex:208: DBConnection.Connection.handle_event/4
+        (stdlib 8.0.1) gen_statem.erl:3743: :gen_statem.loop_state_callback/11
+        (stdlib 8.0.1) proc_lib.erl:333: :proc_lib.init_p_do_apply/3
+    (stdlib 8.0.1) gen_statem.erl:3870: :gen_statem.loop_state_callback_result/11
+    (stdlib 8.0.1) proc_lib.erl:333: :proc_lib.init_p_do_apply/3
+Process Label: "db_conn_1"
+Queue: [cast: {:stop, #Reference<0.2087060526.3504209921.167434>, %DBConnection.ConnectionError{message: "client #PID<0.95.0> (:erlang) stopped: ** (DBConnection.ConnectionError) bad return value: {:ok, %MyXQL.Query{name: \"\", cache: :reference, num_params: nil, ref: nil, statement: \"SELECT COUNT(*) FROM t\", statement_id: nil}, %MyXQL.Result{columns: nil, connection_id: 14, last_insert_id: 0, num_rows: 1, rows: nil, num_warnings: 0}, %MyXQL.Connection{client: %MyXQL.Client{sock: {:ssl, {:sslsocket, #Port<0.7>, #PID<0.203.0>, #PID<0.202.0>, :gen_tcp, :tls_gen_connection, #Reference<0.2087060526.3504209923.164406>, :undefined}}, connection_id: 14}, cursors: %{}, disconnect_on_error_codes: [1461], ping_timeout: 15000, prepare: :named, queries: #Reference<0.2087060526.3504209921.167432>, transaction_status: :idle, last_ref: nil}}\n    (db_connection 2.10.3) lib/db_connection.ex:1435: DBConnection.handle_common_result/3\n    (db_connection 2.10.3) lib/db_connection.ex:1549: DBConnection.run_prepare/4\n    (db_connection 2.10.3) lib/db_connection.ex:1561: DBConnection.run_prepare_execute/5\n    (db_connection 2.10.3) lib/db_connection.ex:1619: DBConnection.run_with_retries/5\n    (db_connection 2.10.3) lib/db_connection.ex:821: DBConnection.parsed_prepare_execute/5\n    (db_connection 2.10.3) lib/db_connection.ex:813: DBConnection.prepare_execute/4\n    (myxql 0.9.0) lib/myxql.ex:354: MyXQL.do_query/4\n    (spike 0.0.1) lib/spike.ex:82: Spike.probe/4\n", severity: :error, reason: :error}, %MyXQL.Connection{client: %MyXQL.Client{sock: {:ssl, {:sslsocket, #Port<0.7>, #PID<0.203.0>, #PID<0.202.0>, :gen_tcp, :tls_gen_connection, #Reference<0.2087060526.3504209923.164406>, :undefined}}, connection_id: 14}, cursors: %{}, disconnect_on_error_codes: [1461], ping_timeout: 15000, prepare: :named, queries: #Reference<0.2087060526.3504209921.167432>, transaction_status: :idle, last_ref: nil}}]
+Postponed: []
+State: {MyXQL.Connection, %MyXQL.Connection{client: %MyXQL.Client{sock: {:ssl, {:sslsocket, #Port<0.7>, #PID<0.203.0>, #PID<0.202.0>, :gen_tcp, :tls_gen_connection, #Reference<0.2087060526.3504209923.164406>, :undefined}}, connection_id: 14}, cursors: %{}, disconnect_on_error_codes: [1461], ping_timeout: 15000, prepare: :named, queries: #Reference<0.2087060526.3504209921.167432>, transaction_status: :idle, last_ref: nil}}
+Callback mode: :handle_event_function, state_enter: false
+  before: @@max_statement_time                                                                                     => ?? {:caught, {:exit, {:killed, {DBConnection.Holder, :checkout, [#PID<0.198.0>, [timeout: 60000]]}}}}
+  before: @@max_session_mem_used                                                                                   => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.198.0>, [timeout: 60000]]}}}}
+  before: @@max_tmp_session_space_usage                                                                            => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.198.0>, [timeout: 60000]]}}}}
+  before: @@max_recursive_iterations                                                                               => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.198.0>, [timeout: 60000]]}}}}
+  binary (prepared): SET SESSION <all four limits>                                                                 => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.198.0>, [timeout: 60000, ...]]}}}}
+  after: @@max_statement_time                                                                                      => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.198.0>, [timeout: 60000]]}}}}
+  after: @@max_session_mem_used                                                                                    => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.198.0>, [timeout: 60000]]}}}}
+  after: @@max_tmp_session_space_usage                                                                             => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.198.0>, [timeout: 60000]]}}}}
+  after: @@max_recursive_iterations                                                                                => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.198.0>, [timeout: 60000]]}}}}
+  binary (prepared): SET STATEMENT max_statement_time=0 FOR SELECT 1                                               => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.198.0>, [timeout: 60000, ...]]}}}}
+  XA START 'x1'                                                                                                    => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.198.0>, [timeout: 60000, ...]]}}}}
+  INSERT INTO t VALUES (100)                                                                                       => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.198.0>, [timeout: 60000, ...]]}}}}
+  XA END 'x1'                                                                                                      => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.198.0>, [timeout: 60000, ...]]}}}}
+  XA PREPARE 'x1'                                                                                                  => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.198.0>, [timeout: 60000, ...]]}}}}
+  root, after A disconnected: XA RECOVER                                                                           => OK rows=0 warnings=0 []
+  root: open InnoDB transactions                                                                                   => OK rows=1 warnings=0 [[0]]
+  XA ROLLBACK 'x1'                                                                                                 => ERR 1397 : XAER_NOTA: Unknown XID
+  CREATE TABLE dd (id INT) DATA DIRECTORY='/tmp'                                                                   => OK affected=0 warnings=0
+  SHOW CREATE TABLE dd                                                                                             => OK rows=1 warnings=0 [["dd", "CREATE TABLE `dd` (\n  `id` int(11) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 CO" <> ...]]
+  SELECT name, space FROM information_schema.innodb_sys_tables WHERE name LIKE '%/dd'                              => OK rows=1 warnings=0 [["vdb7ee2150a259ed3a21232f816/dd", 19]]
+  SELECT name, path FROM information_schema.innodb_sys_datafiles d JOIN information_schema.innodb_sys_tablespace   => ERR 1109 : Unknown table 'innodb_sys_datafiles' in information_schema
+
+## 2. Statement time limit (account MAX_STATEMENT_TIME 3)
+
+  SELECT SLEEP(6)                                                                                                  => ERR 1969 : Query was interrupted: execution time limit 3.0 sec exceeded
+     (SLEEP(6): 3004 ms)
+  SELECT COUNT(*) FROM seq_1_to_100000 a JOIN seq_1_to_100000 b ON a.seq <> b.seq                                  => ERR 1969 : Query was interrupted: execution time limit 3.0 sec exceeded
+     (big join: 3001 ms)
+  CREATE TABLE big (id INT PRIMARY KEY, v VARCHAR(200))                                                            => OK affected=0 warnings=0
+  INSERT INTO big SELECT seq, REPEAT('x', 200) FROM seq_1_to_2000000                                               => OK affected=2000000 warnings=0
+     (insert 2M rows: 3019 ms)
+  rows after timed-out insert (0 means rolled back)                                                                => OK rows=1 warnings=0 [[2000000]]
+  SET SESSION max_statement_time = 0                                                                               => OK affected=0 warnings=0
+  SELECT SLEEP(5) after tenant set max_statement_time=0                                                            => OK rows=1 warnings=0 [[0]]
+     (ALTER after SET 0: 5002 ms)
+  -- second login while first is open (MAX_USER_CONNECTIONS 1):
+  {:error, "ERR 1226: User 'vdb894523d2f52c93ed8612919e' has exceeded the 'max_user_connections' resource (current value: 1)"}
+
+## 3. Recursion, temporary space, memory, packet size (MAX_STATEMENT_TIME 120)
+
+  WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT MAX(n) FROM r                             => OK rows=1 warnings=1 [[100001]]
+     (recursive CTE: 26 ms)
+  SHOW WARNINGS                                                                                                    => OK rows=1 warnings=0 [["Warning", 1931, "Query execution was interrupted. The query exceeded max_recursive_iterations = 100000. The" <> ...]]
+  SHOW GLOBAL STATUS LIKE 'tmp_space_used'                                                                         => OK rows=1 warnings=0 [["Tmp_space_used", "0"]]
+  SELECT seq, REPEAT('x', 500) r FROM seq_1_to_3000000 ORDER BY r, seq DESC LIMIT 1                                => OK rows=1 warnings=0 [[3000000, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" <> ...]]
+     (1.5 GB sort, session tmp limit 256 MB: 0 ms)
+  SET SESSION max_tmp_session_space_usage = 0                                                                      => OK affected=0 warnings=0
+  SELECT seq, REPEAT('x', 500) r FROM seq_1_to_6000000 ORDER BY r, seq DESC LIMIT 1                                => OK rows=1 warnings=0 [[6000000, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" <> ...]]
+     (3 GB sort, session limit removed by tenant, total tmp limit 2 GB: 1 ms)
+  SHOW GLOBAL STATUS LIKE 'max_tmp_space_used'                                                                     => OK rows=1 warnings=0 [["Max_tmp_space_used", "24576"]]
+  SET SESSION group_concat_max_len = 1073741824                                                                    => OK affected=0 warnings=0
+  SELECT LENGTH(GROUP_CONCAT(REPEAT('x', 1000))) FROM seq_1_to_200000                                              => OK rows=1 warnings=1 [[4194304]]
+     (200 MB GROUP_CONCAT, session memory limit 64 MB: 9 ms)
+  SELECT @@max_session_mem_used                                                                                    => OK rows=1 warnings=0 [[67108864]]
+  SET SESSION max_session_mem_used = 1099511627776                                                                 => OK affected=0 warnings=0
+  SELECT LENGTH(GROUP_CONCAT(REPEAT('x', 1000))) FROM seq_1_to_200000                                              => OK rows=1 warnings=1 [[4194304]]
+     (same after tenant raised memory limit: 9 ms)
+  SELECT LENGTH(REPEAT('x', 50 MB)) with max_allowed_packet 4 MiB                                                  => OK rows=1 warnings=1 [[nil]]
+  SHOW WARNINGS                                                                                                    => OK rows=1 warnings=0 [["Warning", 1301, "Result of repeat() was larger than max_allowed_packet (4194304) - truncated"]]
+  CREATE TABLE blobs (id INT PRIMARY KEY, v LONGTEXT)                                                              => OK affected=0 warnings=0
+  INSERT INTO blobs SELECT seq, REPEAT('y', 3000000) FROM seq_1_to_5                                               => OK affected=5 warnings=0
+  SELECT SUM(LENGTH(v)) FROM blobs                                                                                 => OK rows=1 warnings=0 [[Decimal.new("15000000")]]
+  SELECT v FROM blobs (5 rows of 3 MB, each under the packet limit) => OK rows=5 total_bytes=15000000
+  SELECT LENGTH(CONCAT(v, v)) (6 MB value)                                                                         => OK rows=1 warnings=1 [[nil]]
+  SELECT CONCAT(v, v) returned to client => OK value=NULL
+
+## 4. Suspension: ACCOUNT LOCK and KILL USER
+
+  SELECT 'session 1 before lock'                                                                                   => OK rows=1 warnings=0 [["session 1 before lock"]]
+  ALTER USER 'vdb55bf9144eeb26c89d82cba9e'@'127.0.0.1' ACCOUNT LOCK                                                => OK affected=0 warnings=0
+  SELECT 'session 1 still works after lock?'                                                                       => OK rows=1 warnings=0 [["session 1 still works after lock?"]]
+  new login while locked => {:error, "ERR 4151: Access denied, this account is locked"}
+  KILL USER 'vdb55bf9144eeb26c89d82cba9e'                                                                          => OK affected=2 warnings=0
+     (KILL USER: 0 ms)
+  in-flight SLEEP(30) on session 2 => ERR socket closed after 509 ms
+
+13:19:35.120 [error] MyXQL.Connection (#PID<0.230.0> ("db_conn_1")) disconnected: ** (DBConnection.ConnectionError) socket closed
+  SELECT 'session 1 after KILL USER?'                                                                              => ERR socket closed
+
+13:19:35.120 [error] MyXQL.Connection (#PID<0.227.0> ("db_conn_1")) disconnected: ** (DBConnection.ConnectionError) socket closed
+  SELECT COUNT(*) FROM information_schema.processlist WHERE user = 'vdb55bf9144eeb26c89d82cba9e'                   => OK rows=1 warnings=0 [[0]]
+  ALTER USER 'vdb55bf9144eeb26c89d82cba9e'@'127.0.0.1' ACCOUNT UNLOCK                                              => OK affected=0 warnings=0
+  login after unlock => :ok
+  -- backoff_type :stop against a locked account
+
+13:19:35.170 [error] MyXQL.Connection (#PID<0.246.0> ("db_conn_1")) failed to connect: ** (MyXQL.Error) (4151) Access denied, this account is locked
+
+13:19:35.170 [error] :gen_statem #PID<0.246.0> terminating
+** (MyXQL.Error) (4151) Access denied, this account is locked
+    (db_connection 2.10.3) lib/db_connection/connection.ex:125: DBConnection.Connection.handle_event/4
+    (stdlib 8.0.1) gen_statem.erl:3743: :gen_statem.loop_state_callback/11
+    (stdlib 8.0.1) proc_lib.erl:333: :proc_lib.init_p_do_apply/3
+Process Label: "db_conn_1"
+Queue: [internal: {:connect, :init}]
+Postponed: []
+State: MyXQL.Connection
+Callback mode: :handle_event_function, state_enter: false
+  SELECT 1                                                                                                         => ?? {:caught, {:exit, {:killed, {DBConnection.Holder, :checkout, [#PID<0.244.0>, [timeout: 3000]]}}}}
+     (query on pool whose only connection cannot log in: 4 ms)
+  Aborted_connects before=[["Aborted_connects", "4"]] after 3 s=[["Aborted_connects", "5"]] pool alive=false
+
+## 5. Service accounts: cancellation, provisioning, admin reader
+
+  CREATE OR REPLACE USER 'vdb_cancel'@'127.0.0.1' IDENTIFIED BY 'cancel-pw' REQUIRE SSL                            => OK affected=0 warnings=0
+  GRANT CONNECTION ADMIN ON *.* TO 'vdb_cancel'@'127.0.0.1'                                                        => OK affected=0 warnings=0
+  CREATE OR REPLACE USER 'vdb_reader'@'127.0.0.1' IDENTIFIED BY 'reader-pw' REQUIRE SSL                            => OK affected=0 warnings=0
+  GRANT SELECT ON `vdb%`.* TO 'vdb_reader'@'127.0.0.1'                                                             => OK affected=0 warnings=0
+  CREATE OR REPLACE USER 'vdb_prov'@'127.0.0.1' IDENTIFIED BY 'prov-pw' REQUIRE SSL                                => OK affected=0 warnings=0
+  GRANT CREATE USER, CONNECTION ADMIN ON *.* TO 'vdb_prov'@'127.0.0.1'                                             => OK affected=0 warnings=0
+  GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, REFERENCES ON `vdb%`.* TO 'vdb_prov'@'127.0.   => OK affected=0 warnings=0
+  -- cancellation account
+  CREATE TABLE IF NOT EXISTS data (id INT PRIMARY KEY, v TEXT)                                                     => OK affected=0 warnings=0
+  INSERT IGNORE INTO data VALUES (1, 'k-secret')                                                                   => OK affected=1 warnings=0
+  KILL QUERY 25                                                                                                    => OK affected=0 warnings=0
+     (KILL QUERY: 1 ms)
+  tenant SLEEP(30) => ERR 1317 : Query execution was interrupted after 501 ms
+  SELECT 'connection usable after KILL QUERY'                                                                      => OK rows=1 warnings=0 [["connection usable after KILL QUERY"]]
+  KILL CONNECTION 25                                                                                               => OK affected=0 warnings=0
+  SELECT 'after KILL CONNECTION'                                                                                   => ERR socket closed
+
+13:19:38.770 [error] MyXQL.Connection (#PID<0.255.0> ("db_conn_1")) disconnected: ** (DBConnection.ConnectionError) socket closed
+  SELECT * FROM `vdb55bf9144eeb26c89d82cba9e`.data                                                                 => ERR 1142 : SELECT command denied to user 'vdb_cancel'@'127.0.0.1' for table `vdb55bf9144eeb26c89d82cba9e`.`data`
+  cancel: rows visible in processlist                                                                              => OK rows=1 warnings=0 [[1]]
+  SELECT COUNT(*) FROM mysql.global_priv                                                                           => ERR 1142 : SELECT command denied to user 'vdb_cancel'@'127.0.0.1' for table `mysql`.`global_priv`
+  SET GLOBAL max_connections = 2000                                                                                => OK affected=0 warnings=0
+  SET GLOBAL max_allowed_packet = 4194304                                                                          => ERR 1227 : Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+  KILL USER 'vdb55bf9144eeb26c89d82cba9e'                                                                          => OK affected=0 warnings=0
+  -- admin reader with pattern grant `vdb%`.*
+  SELECT * FROM `vdb55bf9144eeb26c89d82cba9e`.data                                                                 => OK rows=1 warnings=0 [[1, "k-secret"]]
+  reader: cross-database join                                                                                      => OK rows=1 warnings=0 [[1]]
+  INSERT INTO `vdb55bf9144eeb26c89d82cba9e`.data VALUES (2, 'x')                                                   => ERR 1142 : INSERT command denied to user 'vdb_reader'@'127.0.0.1' for table `vdb55bf9144eeb26c89d82cba9e`.`data`
+  SELECT COUNT(*) FROM mysql.global_priv                                                                           => ERR 1142 : SELECT command denied to user 'vdb_reader'@'127.0.0.1' for table `mysql`.`global_priv`
+  SELECT COUNT(*) FROM mysql.user                                                                                  => ERR 1142 : SELECT command denied to user 'vdb_reader'@'127.0.0.1' for table `mysql`.`user`
+  reader: databases visible                                                                                        => OK rows=1 warnings=0 [[5]]
+  reader: tenant tables visible                                                                                    => OK rows=1 warnings=0 [[5]]
+  reader: size per database from information_schema                                                                => OK rows=4 warnings=0 [["vdb55bf9144eeb26c89d82cba9e", Decimal.new("16384")], ["vdb7ee2150a259ed3a21232f816", Decimal.new("32768")], ["vdb894523d2f52c93ed8612919e", Decimal.new("49152")], ["vdbedbffbb68ec0fe369c35540e", Decimal.new("16384")]]
+  -- provisioning account with CREATE USER, CONNECTION ADMIN and grantable tenant privileges on `vdb%`.*
+  CREATE DATABASE IF NOT EXISTS `vdb1e79fed15dc0d3e306aac260` CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_c   => OK affected=1 warnings=0
+  prov: CREATE OR REPLACE USER tenant                                                                              => OK affected=0 warnings=0
+  prov: GRANT tenant privileges                                                                                    => OK affected=0 warnings=0
+  tenant login => :ok
+  prov: SHOW GRANTS FOR tenant (verification step)                                                                 => ERR 1044 : Access denied for user 'vdb_prov'@'127.0.0.1' to database 'mysql'
+  ALTER USER 'vdb1e79fed15dc0d3e306aac260'@'127.0.0.1' ACCOUNT LOCK                                                => OK affected=0 warnings=0
+  KILL USER 'vdb1e79fed15dc0d3e306aac260'                                                                          => OK affected=0 warnings=0
+  DROP DATABASE IF EXISTS `vdb1e79fed15dc0d3e306aac260`                                                            => OK affected=0 warnings=0
+  DROP USER IF EXISTS 'vdb1e79fed15dc0d3e306aac260'@'127.0.0.1'                                                    => OK affected=0 warnings=0
+  SELECT COUNT(*) FROM mysql.global_priv                                                                           => ERR 1142 : SELECT command denied to user 'vdb_prov'@'127.0.0.1' for table `mysql`.`global_priv`
+  GRANT SELECT ON mysql.* TO 'vdb_prov'@'127.0.0.1'                                                                => ERR 1044 : Access denied for user 'vdb_prov'@'127.0.0.1' to database 'mysql'
+  GRANT SUPER ON *.* TO 'vdb_prov'@'127.0.0.1'                                                                     => ERR 1045 ER_ACCESS_DENIED_ERROR: Access denied for user 'vdb_prov'@'127.0.0.1' (using password: YES)
+  CREATE DATABASE notvdb                                                                                           => ERR 1044 : Access denied for user 'vdb_prov'@'127.0.0.1' to database 'notvdb'
+  DROP DATABASE mysql                                                                                              => ERR 1044 : Access denied for user 'vdb_prov'@'127.0.0.1' to database 'mysql'
+  prov: ALTER USER root IDENTIFIED BY ... (can it take over root?)                                                 => OK affected=0 warnings=0
+  -- root password restored
+  CREATE USER 'vdb_evil'@'127.0.0.1' IDENTIFIED BY 'x'                                                             => OK affected=0 warnings=0
+  GRANT ALL ON *.* TO 'vdb_evil'@'127.0.0.1'                                                                       => ERR 1045 ER_ACCESS_DENIED_ERROR: Access denied for user 'vdb_prov'@'127.0.0.1' (using password: YES)
+
+left in place for inspection: A=vdb7ee2150a259ed3a21232f816 (table dd with DATA DIRECTORY)
+done

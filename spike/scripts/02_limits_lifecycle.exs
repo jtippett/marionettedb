@@ -1,0 +1,192 @@
+import Spike
+text = [query_type: :text]
+root = open(root_opts())
+timed = fn label, fun ->
+  t0 = System.monotonic_time(:millisecond)
+  r = fun.()
+  IO.puts("     (#{label}: #{System.monotonic_time(:millisecond) - t0} ms)")
+  r
+end
+
+section("1. Retests: multi-statements, session overrides, XA, DATA DIRECTORY")
+a = provision(root, new_name())
+IO.puts("tenant A=#{a}")
+c = open(tenant_opts(a))
+probe(c, "CREATE TABLE t (id INT PRIMARY KEY)")
+probe(c, "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)", [], [query_type: :binary, label: "binary: INSERT 1; INSERT 2"])
+probe(c, "SELECT COUNT(*) FROM t")
+r = try do MyXQL.query_many(c, "INSERT INTO t VALUES (3); INSERT INTO t VALUES (4)", [], query_type: :text) catch k, e -> {:caught, {k, e}} end
+IO.puts("  text via query_many: INSERT 3; INSERT 4 => #{fmt(r)}")
+probe(c, "SELECT COUNT(*) FROM t", [], label: "rows after text multi-statement (4 means both ran)")
+for v <- ~w(max_statement_time max_session_mem_used max_tmp_session_space_usage max_recursive_iterations) do
+  probe(c, "SELECT @@session.#{v}", [], label: "before: @@#{v}")
+end
+probe(c, "SET SESSION max_statement_time=0, max_session_mem_used=1099511627776, max_tmp_session_space_usage=0, max_recursive_iterations=4294967295", [], [query_type: :binary, label: "binary (prepared): SET SESSION <all four limits>"])
+for v <- ~w(max_statement_time max_session_mem_used max_tmp_session_space_usage max_recursive_iterations) do
+  probe(c, "SELECT @@session.#{v}", [], label: "after:  @@#{v}")
+end
+probe(c, "SET STATEMENT max_statement_time=0 FOR SELECT 1", [], [query_type: :binary, label: "binary (prepared): SET STATEMENT max_statement_time=0 FOR SELECT 1"])
+probe(c, "XA START 'x1'", [], text)
+probe(c, "INSERT INTO t VALUES (100)", [], text)
+probe(c, "XA END 'x1'", [], text)
+probe(c, "XA PREPARE 'x1'", [], text)
+close(c)
+Process.sleep(500)
+probe(root, "XA RECOVER", [], [query_type: :text, label: "root, after A disconnected: XA RECOVER"])
+probe(root, "SELECT COUNT(*) FROM information_schema.innodb_trx", [], label: "root: open InnoDB transactions")
+probe(root, "XA ROLLBACK 'x1'", [], text)
+c = open(tenant_opts(a))
+probe(c, "CREATE TABLE dd (id INT) DATA DIRECTORY='/tmp'", [], text)
+probe(c, "SHOW CREATE TABLE dd", [], text)
+probe(root, "SELECT name, space FROM information_schema.innodb_sys_tables WHERE name LIKE '%/dd'")
+probe(root, "SELECT name, path FROM information_schema.innodb_sys_datafiles d JOIN information_schema.innodb_sys_tablespaces s USING (space) WHERE s.name LIKE '%/dd'")
+close(c)
+
+section("2. Statement time limit (account MAX_STATEMENT_TIME 3)")
+l = provision(root, new_name(), limits: "MAX_USER_CONNECTIONS 1 MAX_STATEMENT_TIME 3")
+c = open(tenant_opts(l))
+timed.("SLEEP(6)", fn -> probe(c, "SELECT SLEEP(6)") end)
+timed.("big join", fn -> probe(c, "SELECT COUNT(*) FROM seq_1_to_100000 a JOIN seq_1_to_100000 b ON a.seq <> b.seq") end)
+probe(c, "CREATE TABLE big (id INT PRIMARY KEY, v VARCHAR(200))")
+timed.("insert 2M rows", fn -> probe(c, "INSERT INTO big SELECT seq, REPEAT('x', 200) FROM seq_1_to_2000000") end)
+probe(c, "SELECT COUNT(*) FROM big", [], label: "rows after timed-out insert (0 means rolled back)")
+timed.("ALTER after SET 0", fn ->
+  probe(c, "SET SESSION max_statement_time = 0", [], text)
+  probe(c, "SELECT SLEEP(5)", [], label: "SELECT SLEEP(5) after tenant set max_statement_time=0")
+end)
+note("second login while first is open (MAX_USER_CONNECTIONS 1):")
+IO.puts("  #{inspect(case login(tenant_opts(l)) do {:ok, cl} -> logout(cl); :ok; e -> e end)}")
+close(c)
+
+section("3. Recursion, temporary space, memory, packet size (MAX_STATEMENT_TIME 120)")
+m = provision(root, new_name(), limits: "MAX_USER_CONNECTIONS 1 MAX_STATEMENT_TIME 120")
+c = open(tenant_opts(m))
+long = [timeout: 200_000]
+timed.("recursive CTE", fn -> probe(c, "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT MAX(n) FROM r", [], long) end)
+probe(c, "SHOW WARNINGS", [], text)
+probe(root, "SHOW GLOBAL STATUS LIKE 'tmp_space_used'", [], text)
+timed.("1.5 GB sort, session tmp limit 256 MB", fn -> probe(c, "SELECT seq, REPEAT('x', 500) r FROM seq_1_to_3000000 ORDER BY r, seq DESC LIMIT 1", [], long) end)
+probe(c, "SET SESSION max_tmp_session_space_usage = 0", [], text)
+timed.("3 GB sort, session limit removed by tenant, total tmp limit 2 GB", fn -> probe(c, "SELECT seq, REPEAT('x', 500) r FROM seq_1_to_6000000 ORDER BY r, seq DESC LIMIT 1", [], long) end)
+probe(root, "SHOW GLOBAL STATUS LIKE 'max_tmp_space_used'", [], text)
+probe(c, "SET SESSION group_concat_max_len = 1073741824", [], text)
+timed.("200 MB GROUP_CONCAT, session memory limit 64 MB", fn -> probe(c, "SELECT LENGTH(GROUP_CONCAT(REPEAT('x', 1000))) FROM seq_1_to_200000", [], long) end)
+probe(c, "SELECT @@max_session_mem_used")
+probe(c, "SET SESSION max_session_mem_used = 1099511627776", [], text)
+timed.("same after tenant raised memory limit", fn -> probe(c, "SELECT LENGTH(GROUP_CONCAT(REPEAT('x', 1000))) FROM seq_1_to_200000", [], long) end)
+probe(c, "SELECT LENGTH(REPEAT('x', 50000000))", [], label: "SELECT LENGTH(REPEAT('x', 50 MB)) with max_allowed_packet 4 MiB")
+probe(c, "SHOW WARNINGS", [], text)
+probe(c, "CREATE TABLE blobs (id INT PRIMARY KEY, v LONGTEXT)")
+probe(c, "INSERT INTO blobs SELECT seq, REPEAT('y', 3000000) FROM seq_1_to_5")
+probe(c, "SELECT SUM(LENGTH(v)) FROM blobs")
+r = MyXQL.query(c, "SELECT v FROM blobs", [], long)
+IO.puts("  SELECT v FROM blobs (5 rows of 3 MB, each under the packet limit) => #{case r do {:ok, x} -> "OK rows=#{x.num_rows} total_bytes=#{x.rows |> Enum.map(fn [v] -> byte_size(v) end) |> Enum.sum()}"; other -> fmt(other) end}")
+probe(c, "SELECT LENGTH(CONCAT(v, v)) FROM blobs LIMIT 1", [], label: "SELECT LENGTH(CONCAT(v, v)) (6 MB value)")
+r = MyXQL.query(c, "SELECT CONCAT(v, v) FROM blobs LIMIT 1", [], long)
+IO.puts("  SELECT CONCAT(v, v) returned to client => #{case r do {:ok, %{rows: [[v]]}} -> "OK value=#{if v, do: byte_size(v), else: "NULL"}"; other -> fmt(other) end}")
+close(c)
+
+section("4. Suspension: ACCOUNT LOCK and KILL USER")
+k = provision(root, new_name(), limits: "MAX_USER_CONNECTIONS 3 MAX_STATEMENT_TIME 60")
+c1 = open(tenant_opts(k))
+c2 = open(tenant_opts(k))
+probe(c1, "SELECT 'session 1 before lock'")
+sleeper = Task.async(fn -> t0 = System.monotonic_time(:millisecond); r = (try do MyXQL.query(c2, "SELECT SLEEP(30)", [], timeout: 60_000) catch k2, e -> {:caught, {k2, e}} end); {r, System.monotonic_time(:millisecond) - t0} end)
+Process.sleep(500)
+probe(root, "ALTER USER '#{k}'@'127.0.0.1' ACCOUNT LOCK", [], text)
+probe(c1, "SELECT 'session 1 still works after lock?'")
+IO.puts("  new login while locked => #{inspect(case login(tenant_opts(k)) do {:ok, cl} -> logout(cl); :ok; e -> e end)}")
+timed.("KILL USER", fn -> probe(root, "KILL USER '#{k}'", [], text) end)
+{sr, sms} = Task.await(sleeper, 70_000)
+IO.puts("  in-flight SLEEP(30) on session 2 => #{fmt(sr)} after #{sms} ms")
+probe(c1, "SELECT 'session 1 after KILL USER?'")
+probe(root, "SELECT COUNT(*) FROM information_schema.processlist WHERE user = '#{k}'")
+probe(root, "ALTER USER '#{k}'@'127.0.0.1' ACCOUNT UNLOCK", [], text)
+IO.puts("  login after unlock => #{inspect(case login(tenant_opts(k)) do {:ok, cl} -> logout(cl); :ok; e -> e end)}")
+note("backoff_type :stop against a locked account")
+MyXQL.query!(root, "ALTER USER '#{k}'@'127.0.0.1' ACCOUNT LOCK", [], text)
+before = MyXQL.query!(root, "SHOW GLOBAL STATUS LIKE 'Aborted_connects'", [], text).rows
+lc = open(tenant_opts(k))
+timed.("query on pool whose only connection cannot log in", fn -> probe(lc, "SELECT 1", [], timeout: 3000) end)
+Process.sleep(3000)
+IO.puts("  Aborted_connects before=#{inspect(before)} after 3 s=#{inspect(MyXQL.query!(root, "SHOW GLOBAL STATUS LIKE 'Aborted_connects'", [], text).rows)} pool alive=#{Process.alive?(lc)}")
+MyXQL.query!(root, "ALTER USER '#{k}'@'127.0.0.1' ACCOUNT UNLOCK", [], text)
+
+section("5. Service accounts: cancellation, provisioning, admin reader")
+for sql <- [
+      "CREATE OR REPLACE USER 'vdb_cancel'@'127.0.0.1' IDENTIFIED BY 'cancel-pw' REQUIRE SSL",
+      "GRANT CONNECTION ADMIN ON *.* TO 'vdb_cancel'@'127.0.0.1'",
+      "CREATE OR REPLACE USER 'vdb_reader'@'127.0.0.1' IDENTIFIED BY 'reader-pw' REQUIRE SSL",
+      "GRANT SELECT ON `vdb%`.* TO 'vdb_reader'@'127.0.0.1'",
+      "CREATE OR REPLACE USER 'vdb_prov'@'127.0.0.1' IDENTIFIED BY 'prov-pw' REQUIRE SSL",
+      "GRANT CREATE USER, CONNECTION ADMIN ON *.* TO 'vdb_prov'@'127.0.0.1'",
+      "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, REFERENCES ON `vdb%`.* TO 'vdb_prov'@'127.0.0.1' WITH GRANT OPTION"
+    ] do
+  probe(root, sql, [], text)
+end
+svc = fn user, pw -> open(base() ++ [username: user, password: pw]) end
+
+note("cancellation account")
+cancel = svc.("vdb_cancel", "cancel-pw")
+t = open(tenant_opts(k))
+tid = MyXQL.query!(t, "SELECT CONNECTION_ID()").rows |> hd() |> hd()
+probe(t, "CREATE TABLE IF NOT EXISTS data (id INT PRIMARY KEY, v TEXT)")
+probe(t, "INSERT IGNORE INTO data VALUES (1, 'k-secret')")
+sleeper = Task.async(fn -> t0 = System.monotonic_time(:millisecond); r = MyXQL.query(t, "SELECT SLEEP(30)", [], timeout: 60_000); {r, System.monotonic_time(:millisecond) - t0} end)
+Process.sleep(500)
+timed.("KILL QUERY", fn -> probe(cancel, "KILL QUERY #{tid}", [], text) end)
+{sr, sms} = Task.await(sleeper, 70_000)
+IO.puts("  tenant SLEEP(30) => #{fmt(sr)} after #{sms} ms")
+probe(t, "SELECT 'connection usable after KILL QUERY'")
+probe(cancel, "KILL CONNECTION #{tid}", [], text)
+probe(t, "SELECT 'after KILL CONNECTION'", [], timeout: 3000)
+probe(cancel, "SELECT * FROM `#{k}`.data")
+probe(cancel, "SELECT COUNT(*) FROM information_schema.processlist", [], label: "cancel: rows visible in processlist")
+probe(cancel, "SELECT COUNT(*) FROM mysql.global_priv")
+probe(cancel, "SET GLOBAL max_connections = 2000", [], text)
+probe(cancel, "SET GLOBAL max_allowed_packet = 4194304", [], text)
+probe(cancel, "KILL USER '#{k}'", [], text)
+
+note("admin reader with pattern grant `vdb%`.*")
+reader = svc.("vdb_reader", "reader-pw")
+probe(reader, "SELECT * FROM `#{k}`.data")
+probe(reader, "SELECT COUNT(*) FROM `#{k}`.data x JOIN `#{m}`.blobs y ON x.id = y.id", [], label: "reader: cross-database join")
+probe(reader, "INSERT INTO `#{k}`.data VALUES (2, 'x')")
+probe(reader, "SELECT COUNT(*) FROM mysql.global_priv")
+probe(reader, "SELECT COUNT(*) FROM mysql.user")
+probe(reader, "SELECT COUNT(*) FROM information_schema.schemata", [], label: "reader: databases visible")
+probe(reader, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema LIKE 'vdb%'", [], label: "reader: tenant tables visible")
+probe(reader, "SELECT table_schema, SUM(data_length + index_length) FROM information_schema.tables WHERE table_schema LIKE 'vdb%' GROUP BY 1", [], label: "reader: size per database from information_schema")
+
+note("provisioning account with CREATE USER, CONNECTION ADMIN and grantable tenant privileges on `vdb%`.*")
+prov = svc.("vdb_prov", "prov-pw")
+n = new_name()
+probe(prov, "CREATE DATABASE IF NOT EXISTS `#{n}` CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci", [], text)
+probe(prov, "CREATE OR REPLACE USER '#{n}'@'127.0.0.1' IDENTIFIED BY '#{secret(n)}' REQUIRE SSL WITH MAX_USER_CONNECTIONS 1 MAX_STATEMENT_TIME 10", [], [query_type: :text, label: "prov: CREATE OR REPLACE USER tenant"])
+probe(prov, "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, REFERENCES ON `#{n}`.* TO '#{n}'@'127.0.0.1'", [], [query_type: :text, label: "prov: GRANT tenant privileges"])
+IO.puts("  tenant login => #{inspect(case login(tenant_opts(n)) do {:ok, cl} -> logout(cl); :ok; e -> e end)}")
+probe(prov, "SHOW GRANTS FOR '#{n}'@'127.0.0.1'", [], [query_type: :text, label: "prov: SHOW GRANTS FOR tenant (verification step)"])
+probe(prov, "ALTER USER '#{n}'@'127.0.0.1' ACCOUNT LOCK", [], text)
+probe(prov, "KILL USER '#{n}'", [], text)
+probe(prov, "DROP DATABASE IF EXISTS `#{n}`", [], text)
+probe(prov, "DROP USER IF EXISTS '#{n}'@'127.0.0.1'", [], text)
+probe(prov, "SELECT COUNT(*) FROM mysql.global_priv")
+probe(prov, "GRANT SELECT ON mysql.* TO 'vdb_prov'@'127.0.0.1'", [], text)
+probe(prov, "GRANT SUPER ON *.* TO 'vdb_prov'@'127.0.0.1'", [], text)
+probe(prov, "CREATE DATABASE notvdb", [], text)
+probe(prov, "DROP DATABASE mysql", [], text)
+r = probe(prov, "ALTER USER 'root'@'127.0.0.1' IDENTIFIED BY 'hijacked'", [], [query_type: :text, label: "prov: ALTER USER root IDENTIFIED BY ... (can it take over root?)"])
+if match?({:ok, _}, r) do
+  MyXQL.query!(root, "ALTER USER 'root'@'127.0.0.1' IDENTIFIED BY 'spike-root'", [], text)
+  note("root password restored")
+end
+r = probe(prov, "CREATE USER 'vdb_evil'@'127.0.0.1' IDENTIFIED BY 'x'", [], text)
+probe(prov, "GRANT ALL ON *.* TO 'vdb_evil'@'127.0.0.1'", [], text)
+if match?({:ok, _}, r), do: MyXQL.query!(root, "DROP USER 'vdb_evil'@'127.0.0.1'", [], text)
+
+IO.puts("\nleft in place for inspection: A=#{a} (table dd with DATA DIRECTORY)")
+for n <- [l, m, k] do
+  MyXQL.query!(root, "DROP DATABASE IF EXISTS `#{n}`", [], text)
+  MyXQL.query!(root, "DROP USER IF EXISTS '#{n}'@'127.0.0.1'", [], text)
+end
+IO.puts("done")

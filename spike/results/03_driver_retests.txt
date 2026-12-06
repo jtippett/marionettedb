@@ -1,0 +1,82 @@
+Compiling 1 file (.ex)
+
+## 1. Retests on fresh connections
+
+  CREATE TABLE t (id INT PRIMARY KEY)                                                                              => OK affected=0 warnings=0
+  rows after text-protocol 'INSERT 3; INSERT 4' (2 means both statements ran)                                      => OK rows=1 warnings=0 [[2]]
+  limits before                                                                                                    => OK rows=1 warnings=0 [[3.0, 67108864, 268435456, 100000]]
+  prepared: SET SESSION <all four limits>                                                                          => OK affected=0 warnings=0
+  limits after                                                                                                     => OK rows=1 warnings=0 [[0.0, 1099511627776, 0, 4294967295]]
+  prepared: SET STATEMENT max_statement_time=0 FOR SELECT 1                                                        => OK rows=1 warnings=0 [[1]]
+  XA START 'x1'                                                                                                    => OK affected=0 warnings=0
+  INSERT INTO t VALUES (100)                                                                                       => OK affected=1 warnings=0
+  XA END 'x1'                                                                                                      => OK affected=0 warnings=0
+  XA PREPARE 'x1'                                                                                                  => OK affected=0 warnings=0
+  root, after tenant disconnected: XA RECOVER                                                                      => OK rows=1 warnings=0 [[1, 2, 0, "x1"]]
+  SELECT trx_state, trx_started FROM information_schema.innodb_trx                                                 => OK rows=1 warnings=0 [["RUNNING", ~N[2026-12-06 06:22:01]]]
+  XA ROLLBACK 'x1'                                                                                                 => OK affected=0 warnings=0
+  -- does MAX_STATEMENT_TIME 3 stop writes and DDL?
+  CREATE TABLE big (id INT PRIMARY KEY, v VARCHAR(200))                                                            => OK affected=0 warnings=0
+  INSERT INTO big SELECT seq, REPEAT('x', 200) FROM seq_1_to_10000000                                              => ERR 1969 : Query was interrupted: execution time limit 3.0 sec exceeded
+     (INSERT..SELECT 10M rows: 5468 ms)
+  SELECT COUNT(*) FROM big                                                                                         => OK rows=1 warnings=0 [[0]]
+  INSERT IGNORE INTO big SELECT seq, REPEAT('x', 200) FROM seq_1_to_3000000                                        => OK affected=3000000 warnings=0
+     (load 3M rows (limit 300 s): 4203 ms)
+  UPDATE big SET v = REPEAT('y', 200)                                                                              => ERR 1969 : Query was interrupted: execution time limit 1.0 sec exceeded
+     (UPDATE all rows, limit 1 s: 1846 ms)
+  ALTER TABLE big ADD INDEX (v)                                                                                    => ERR 1317 : Query execution was interrupted
+     (ALTER TABLE ADD INDEX, limit 1 s: 1008 ms)
+  ALTER TABLE big FORCE                                                                                            => ERR 1317 : Query execution was interrupted
+     (ALTER TABLE FORCE (rebuild), limit 1 s: 1003 ms)
+  DELETE FROM big                                                                                                  => ERR 1969 : Query was interrupted: execution time limit 1.0 sec exceeded
+     (DELETE all rows, limit 1 s: 2557 ms)
+  SELECT COUNT(*) FROM big                                                                                         => OK rows=1 warnings=0 [[3000000]]
+
+## 2. Temporary space and memory limits with real spills (MAX_STATEMENT_TIME 120)
+
+  SELECT COUNT(*) FROM (SELECT DISTINCT CONCAT(seq, REPEAT('x', 500)) r FROM seq_1_to_3000000) t                   => ERR 201 : Local temporary space limit reached
+     (DISTINCT over 1.5 GB, session tmp limit 256 MB: 2052 ms)
+     Created_tmp_disk_tables +2, Max_tmp_space_used=2147483648
+  SET SESSION max_tmp_session_space_usage = 0                                                                      => OK affected=0 warnings=0
+  SELECT COUNT(*) FROM (SELECT DISTINCT CONCAT(seq, REPEAT('x', 500)) r FROM seq_1_to_6000000) t                   => ERR 202 : Global temporary space limit reached
+     (DISTINCT over 3 GB after tenant removed session limit; global tmp limit 2 GB: 17770 ms)
+     Max_tmp_space_used=2147483648
+  SET SESSION tmp_memory_table_size = 8589934592, max_heap_table_size = 8589934592                                 => OK affected=0 warnings=0
+  SELECT COUNT(*) FROM (SELECT DISTINCT CONCAT(seq, REPEAT('x', 200)) r FROM seq_1_to_3000000) t                   => ERR 1290 : The MariaDB server is running with the --max-session-mem-used=67108864 option so it cannot execute this statement
+     (600 MB in-memory temp table, session memory limit 64 MB: 1 ms)
+  SET SESSION max_session_mem_used = 1099511627776                                                                 => OK affected=0 warnings=0
+  SELECT COUNT(*) FROM (SELECT DISTINCT CONCAT(seq, REPEAT('x', 200)) r FROM seq_1_to_3000000) t                   => OK rows=1 warnings=0 [[3000000]]
+     (same after tenant raised its own memory limit: 7404 ms)
+     mariadbd RSS before=2969680 kB after=5388116 kB; Max_memory_used status: [["Memory_used", "6787544008"], ["Memory_used_initial", "4638380176"]]
+
+## 3. Authentication plugins
+
+  INSTALL SONAME 'auth_ed25519'                                                                                    => OK affected=0 warnings=0
+  CREATE OR REPLACE USER 'vdb_ed'@'127.0.0.1' IDENTIFIED VIA ed25519 USING PASSWORD('ed-pw')                       => OK affected=0 warnings=0
+  MyXQL login to an ed25519 account => {:error, "DRIVER CRASH MatchError"}
+  DROP USER 'vdb_ed'@'127.0.0.1'                                                                                   => OK affected=0 warnings=0
+  plugin used by tenant accounts created with IDENTIFIED BY                                                        => OK rows=1 warnings=0 [["mysql_native_password"]]
+
+## 4. Bounding results
+
+  DROP TABLE big                                                                                                   => OK affected=0 warnings=0
+  CREATE TABLE wide (id INT PRIMARY KEY, v VARCHAR(200))                                                           => OK affected=0 warnings=0
+  INSERT INTO wide SELECT seq, REPEAT('x', 200) FROM seq_1_to_1000000                                              => OK affected=1000000 warnings=0
+     (load 1M rows x 200 bytes: 1491 ms)
+  plain query, whole result buffered:            rows=1000000 1081 ms, BEAM peak +696 MiB
+  server cursor, stop after 1001 rows:           rows=1001 315 ms, BEAM peak +0 MiB, Created_tmp_disk_tables +1, Max_tmp_space_used=2147483648
+  server cursor on an empty result:              rows=0 41 ms, BEAM peak +0 MiB
+  wrapped in outer LIMIT 1001:                   rows=1001 1 ms, BEAM peak +0 MiB
+  wrapped, inner ORDER BY on unindexed column:   rows=1001 41 ms, BEAM peak +0 MiB
+  wrap breaks on duplicate column names:                                                                           => ERR 1060 : Duplicate column name 'id'
+  SET STATEMENT sql_select_limit=5 FOR SELECT id FROM wide                                                         => OK rows=5 warnings=0 [[1], [2], [3], [4]]
+  SET STATEMENT sql_select_limit=5 FOR SELECT ... LIMIT 20 (explicit LIMIT wins?)                                  => OK rows=20 warnings=0 [[1], [2], [3], [4]]
+  -- low-level client: prepare, execute with read-only cursor, fetch 1001, close socket
+  MyXQL.Client cursor fetch:                     rows=1001 268 ms, BEAM peak +0 MiB, connection_id known at connect=50
+
+## 5. Cost of connecting per request
+
+** (ArithmeticError) bad argument in arithmetic expression
+    (spike 0.0.1) lib/spike.ex:115: anonymous fn/3 in Spike.percentiles/1
+    (spike 0.0.1) lib/spike.ex:116: Spike.percentiles/1
+    scripts/03_driver_retests.exs:145: (file)

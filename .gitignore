@@ -1,0 +1,9 @@
+/_build/
+/deps/
+/spike/_build/
+/spike/deps/
+/spike/results/acks.txt
+/spike/results/backup.log
+erl_crash.dump
+/spike/results/tenants.txt
+/doc/

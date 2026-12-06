@@ -1,0 +1,46 @@
+defmodule VirtualDB.Instance do
+  @moduledoc false
+  # Immutable configuration of one running VirtualDB instance, kept in :persistent_term.
+
+  @enforce_keys [:name, :registry, :host, :master_key, :policy]
+  defstruct [
+    :name,
+    :registry,
+    :host,
+    :master_key,
+    :policy,
+    :tasks,
+    :admission,
+    :cache,
+    :tracker,
+    adapter: VirtualDB.Adapter.MariaDB,
+    registry_ttl_ms: 5_000,
+    touch_interval_ms: 60_000
+  ]
+
+  def put(%__MODULE__{name: name} = instance), do: :persistent_term.put({VirtualDB, name}, instance)
+  def delete(name), do: :persistent_term.erase({VirtualDB, name})
+
+  def fetch!(name) do
+    case :persistent_term.get({VirtualDB, name}, nil) do
+      nil -> raise ArgumentError, "VirtualDB instance #{inspect(name)} is not running"
+      instance -> instance
+    end
+  end
+
+  def registry(%__MODULE__{registry: {module, handle}}, fun, args), do: apply(module, fun, [handle | args])
+
+  def secret(%__MODULE__{} = instance, record) do
+    VirtualDB.Credentials.derive(
+      instance.master_key,
+      record.host_id,
+      record.physical_name,
+      record.credential_version
+    )
+  end
+end
+
+defimpl Inspect, for: VirtualDB.Instance do
+  # The struct holds the master key. Never print it.
+  def inspect(instance, _opts), do: "#VirtualDB.Instance<#{inspect(instance.name)}>"
+end

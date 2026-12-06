@@ -1,0 +1,9 @@
+server commands used by the benign corpus (the allowed set):
+  Com_alter_table Com_create_index Com_create_sequence Com_create_table Com_delete Com_drop_index Com_drop_table Com_insert Com_insert_select Com_rename_table Com_replace Com_select Com_show_create_table Com_show_errors Com_show_explain Com_show_fields Com_show_keys Com_show_status Com_show_tables Com_show_warnings Com_stmt_close Com_stmt_execute Com_stmt_prepare Com_stmt_reset Com_truncate Com_update
+
+candidates generated:        100000
+accepted by the filter:      23095
+  of which the server ran:   3163
+violations:                  0
+elapsed:                     1153 s
+

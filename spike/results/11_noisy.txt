@@ -1,0 +1,7 @@
+### noisy neighbours at 50000 databases: 32 ordinary tenants, 16 abusive tenants (each limited to 1 connection, 10 s statements)
+
+  baseline, no abuse:                            n=1920 p50=5.32ms p95=11.42ms p99=137.31ms max=149.92ms
+  16 abusers, cpu:                               n=1920 p50=23.49ms p95=42.64ms p99=58.72ms max=86.05ms
+  16 abusers, spill:                             n=1920 p50=12.55ms p95=26.20ms p99=37.50ms max=45.23ms
+  16 abusers, write:                             n=1920 p50=22.78ms p95=42.20ms p99=49.33ms max=56.22ms
+  16 abusers, mixed:                             n=1920 p50=42.78ms p95=63.63ms p99=70.42ms max=88.05ms

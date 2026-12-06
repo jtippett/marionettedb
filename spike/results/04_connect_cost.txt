@@ -1,0 +1,11 @@
+
+## 5. Cost of connecting per request
+
+  TLS, tenant account, connect + SELECT 1 + close:   n=500 p50=2.52ms p95=2.69ms p99=3.04ms max=5.02ms
+  no TLS, root, connect + SELECT 1 + close:          n=500 p50=0.35ms p95=0.38ms p99=0.40ms max=0.42ms
+  already-open connection, SELECT 1 only:            n=500 p50=0.08ms p95=0.09ms p99=0.10ms max=0.12ms
+  TLS, full MyXQL.start_link pool of 1 + query:      n=200 p50=2.80ms p95=3.01ms p99=3.33ms max=5.75ms
+  16 tenants in parallel, TLS connect-per-request:  n=1600 p50=4.61ms p95=7.74ms p99=9.72ms max=13.57ms  throughput=3164/s
+  64 tenants in parallel, TLS connect-per-request:  n=6400 p50=7.40ms p95=62.69ms p99=81.33ms max=100.34ms  throughput=3129/s
+
+done

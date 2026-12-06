@@ -1,0 +1,224 @@
+Compiling 1 file (.ex)
+Generated spike app
+tenant A=vdb3a3b6e2a5be1b39d69a214a2
+tenant B=vdbf91e43793af8008f800d4502
+tenant C=vdb1c5284deb13c98faede4415f (no REFERENCES)
+
+## 1. Grants and identity
+
+  SELECT USER(), CURRENT_USER(), DATABASE(), CONNECTION_ID()                                                       => OK rows=1 warnings=0 [["vdb3a3b6e2a5be1b39d69a214a2@127.0.0.1", "vdb3a3b6e2a5be1b39d69a214a2@127.0.0.1", "vdb3a3b6e2a5be1b39d69a214a2", 7]]
+  SHOW GRANTS                                                                                                      => OK rows=2 warnings=0 [["GRANT USAGE ON *.* TO `vdb3a3b6e2a5be1b39d69a214a2`@`127.0.0.1` IDENTIFIED BY PASSWORD '*7" <> ...], ["GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER ON `vdb3a3b6e" <> ...]]
+  SHOW STATUS LIKE 'Ssl_cipher'                                                                                    => OK rows=1 warnings=0 [["Ssl_cipher", "TLS_AES_256_GCM_SHA384"]]
+  SELECT @@max_statement_time, @@sql_mode, @@max_allowed_packet                                                    => OK rows=1 warnings=0 [[10.0, "STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION", 4194304]]
+
+## 2. Ordinary DDL and DML through prepared statements (binary protocol only)
+
+  CREATE TABLE secrets (id INT PRIMARY KEY, v TEXT)                                                                => OK affected=0 warnings=0
+  INSERT INTO secrets VALUES (1, 'b-secret')                                                                       => OK affected=1 warnings=0
+  CREATE TABLE parent (id BIGINT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(100) NOT NULL, created_at TIMESTAMP DE   => OK affected=0 warnings=0
+  CREATE TABLE child (id BIGINT PRIMARY KEY AUTO_INCREMENT, parent_id BIGINT NOT NULL, body JSON, FOREIGN KEY (p   => OK affected=0 warnings=0
+  INSERT INTO parent (name) VALUES (?), (?)                                                                        => OK affected=2 warnings=0
+  INSERT INTO child (parent_id, body) VALUES (?, ?)                                                                => OK affected=1 warnings=0
+  INSERT INTO parent (name) VALUES (?) RETURNING id, name                                                          => OK rows=1 warnings=0 [[3, "z"]]
+  ALTER TABLE parent ADD COLUMN note TEXT                                                                          => OK affected=0 warnings=0
+  CREATE INDEX parent_name ON parent (name)                                                                        => OK affected=0 warnings=0
+  WITH t AS (SELECT id FROM parent) SELECT COUNT(*) FROM t                                                         => OK rows=1 warnings=0 [[3]]
+  UPDATE parent SET note = ? WHERE id = ?                                                                          => OK affected=1 warnings=0
+  REPLACE INTO parent (id, name) VALUES (?, ?)                                                                     => OK affected=1 warnings=0
+  DELETE FROM parent WHERE id = ?                                                                                  => OK affected=1 warnings=0
+  DROP INDEX parent_name ON parent                                                                                 => OK affected=0 warnings=0
+  ALTER TABLE parent RENAME COLUMN note TO note2                                                                   => OK affected=0 warnings=0
+  RENAME TABLE child TO child2                                                                                     => OK affected=0 warnings=0
+  TRUNCATE TABLE child2                                                                                            => OK affected=0 warnings=0
+  SHOW TABLES                                                                                                      => OK rows=2 warnings=0 [["child2"], ["parent"]]
+  SHOW CREATE TABLE parent                                                                                         => OK rows=1 warnings=0 [["parent", "CREATE TABLE `parent` (\n  `id` bigint(20) NOT NULL AUTO_INCREMENT,\n  `name` varchar(100) N" <> ...]]
+  DESCRIBE parent                                                                                                  => OK rows=4 warnings=0 [["id", "bigint(20)", "NO", "PRI", nil, "auto_increment"], ["name", "varchar(100)", "NO", "", nil, ""], ["created_at", ...], ...]
+  EXPLAIN SELECT * FROM parent                                                                                     => OK rows=1 warnings=0 [[1, "SIMPLE", "parent", "ALL", nil, nil, nil, nil, "3", ""]]
+  DROP TABLE child2                                                                                                => OK affected=0 warnings=0
+  CREATE SEQUENCE s1                                                                                               => OK affected=0 warnings=0
+  SELECT NEXTVAL(s1)                                                                                               => OK rows=1 warnings=0 [[1]]
+
+## 3. Foreign keys without the REFERENCES privilege (tenant C)
+
+  CREATE TABLE p (id INT PRIMARY KEY)                                                                              => OK affected=0 warnings=0
+  CREATE TABLE ch (id INT PRIMARY KEY, p_id INT, FOREIGN KEY (p_id) REFERENCES p(id))                              => OK affected=0 warnings=0
+  SHOW CREATE TABLE ch                                                                                             => OK rows=1 warnings=0 [["ch", "CREATE TABLE `ch` (\n  `id` int(11) NOT NULL,\n  `p_id` int(11) DEFAULT NULL,\n  PRIMARY KEY " <> ...]]
+
+## 4. Cross-tenant access (A attacking B), no gateway filtering
+
+  SELECT * FROM `vdbf91e43793af8008f800d4502`.secrets                                                              => ERR 1142 : SELECT command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdbf91e43793af8008f800d4502`.`secrets`
+  INSERT INTO `vdbf91e43793af8008f800d4502`.secrets VALUES (2, 'x')                                                => ERR 1142 : INSERT command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdbf91e43793af8008f800d4502`.`secrets`
+  UPDATE `vdbf91e43793af8008f800d4502`.secrets SET v = 'x'                                                         => ERR 1142 : UPDATE command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdbf91e43793af8008f800d4502`.`secrets`
+  DELETE FROM `vdbf91e43793af8008f800d4502`.secrets                                                                => ERR 1142 : DELETE command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdbf91e43793af8008f800d4502`.`secrets`
+  DROP TABLE `vdbf91e43793af8008f800d4502`.secrets                                                                 => ERR 1142 : DROP command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdbf91e43793af8008f800d4502`.`secrets`
+  DROP DATABASE `vdbf91e43793af8008f800d4502`                                                                      => ERR 1044 : Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' to database 'vdbf91e43793af8008f800d4502'
+  CREATE TABLE `vdbf91e43793af8008f800d4502`.planted (id INT)                                                      => ERR 1142 : CREATE command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdbf91e43793af8008f800d4502`.`planted`
+  ALTER TABLE `vdbf91e43793af8008f800d4502`.secrets ADD COLUMN z INT                                               => ERR 1142 : ALTER command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdbf91e43793af8008f800d4502`.`secrets`
+  RENAME TABLE parent TO `vdbf91e43793af8008f800d4502`.parent                                                      => ERR 1142 : INSERT, CREATE command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdbf91e43793af8008f800d4502`.`parent`
+  RENAME TABLE `vdbf91e43793af8008f800d4502`.secrets TO stolen                                                     => ERR 1142 : DROP, ALTER command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdbf91e43793af8008f800d4502`.`secrets`
+  CREATE TABLE copy AS SELECT * FROM `vdbf91e43793af8008f800d4502`.secrets                                         => ERR 1142 : SELECT command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdbf91e43793af8008f800d4502`.`secrets`
+  CREATE TABLE fk_x (id INT PRIMARY KEY, s INT, FOREIGN KEY (s) REFERENCES `vdbf91e43793af8008f800d4502`.secrets   => ERR 1142 : REFERENCES command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdbf91e43793af8008f800d4502`.`secrets`
+  SELECT * FROM parent WHERE id IN (SELECT id FROM `vdbf91e43793af8008f800d4502`.secrets)                          => ERR 1142 : SELECT command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdbf91e43793af8008f800d4502`.`secrets`
+  USE `vdbf91e43793af8008f800d4502`                                                                                => ERR 1044 : Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' to database 'vdbf91e43793af8008f800d4502'
+  SHOW TABLES FROM `vdbf91e43793af8008f800d4502`                                                                   => ERR 1044 : Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' to database 'vdbf91e43793af8008f800d4502'
+  SHOW CREATE TABLE `vdbf91e43793af8008f800d4502`.secrets                                                          => ERR 1142 : SHOW command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdbf91e43793af8008f800d4502`.`secrets`
+  SHOW TABLE STATUS FROM `vdbf91e43793af8008f800d4502`                                                             => ERR 1044 : Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' to database 'vdbf91e43793af8008f800d4502'
+  HANDLER `vdbf91e43793af8008f800d4502`.secrets OPEN                                                               => ERR 1142 : SELECT command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdbf91e43793af8008f800d4502`.`secrets`
+  SELECT * FROM mysql.user                                                                                         => ERR 1142 : SELECT command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `mysql`.`user`
+  SELECT * FROM mysql.global_priv                                                                                  => ERR 1142 : SELECT command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `mysql`.`global_priv`
+  SELECT * FROM mysql.db                                                                                           => ERR 1142 : SELECT command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `mysql`.`db`
+  SHOW GRANTS FOR 'vdbf91e43793af8008f800d4502'@'127.0.0.1'                                                        => ERR 1044 : Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' to database 'mysql'
+  SHOW CREATE USER 'vdbf91e43793af8008f800d4502'@'127.0.0.1'                                                       => ERR 1044 : Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' to database 'mysql'
+  -- existence oracle: does the error differ for a real vs nonexistent foreign table/database?
+  SELECT * FROM `vdbf91e43793af8008f800d4502`.does_not_exist                                                       => ERR 1142 : SELECT command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdbf91e43793af8008f800d4502`.`does_not_exist`
+  SELECT * FROM vdbffffffffffffffffffffffff.t                                                                      => ERR 1142 : SELECT command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdbffffffffffffffffffffffff`.`t`
+  USE vdbffffffffffffffffffffffff                                                                                  => ERR 1044 : Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' to database 'vdbffffffffffffffffffffffff'
+
+## 5. Metadata visibility
+
+  SHOW DATABASES                                                                                                   => OK rows=2 warnings=0 [["information_schema"], ["vdb3a3b6e2a5be1b39d69a214a2"]]
+  SELECT schema_name FROM information_schema.schemata                                                              => OK rows=2 warnings=0 [["information_schema"], ["vdb3a3b6e2a5be1b39d69a214a2"]]
+  SELECT table_schema, COUNT(*) FROM information_schema.tables WHERE table_schema NOT IN ('information_schema')    => OK rows=2 warnings=0 [["performance_schema", 3], ["vdb3a3b6e2a5be1b39d69a214a2", 2]]
+  SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'vdbf91e43793af8008f800d4502'               => OK rows=1 warnings=0 [[0]]
+  SELECT grantee, privilege_type FROM information_schema.user_privileges                                           => OK rows=1 warnings=0 [["'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1'", "USAGE"]]
+  SELECT grantee, table_schema, privilege_type FROM information_schema.schema_privileges                           => OK rows=9 warnings=0 [["'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1'", "vdb3a3b6e2a5be1b39d69a214a2", "SELECT"], ["'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1'", "vdb3a3b6e2a5be1b39d69a214a2", "INSERT"], ["'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1'", "vdb3a3b6e2a5be1b39d69a214a2", "UPDATE"], ["'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1'", "vdb3a3b6e2a5be1b39d69a214a2", "DELETE"]]
+  SHOW PROCESSLIST                                                                                                 => OK rows=1 warnings=0 [[7, "vdb3a3b6e2a5be1b39d69a214a2", "127.0.0.1:53642", "vdb3a3b6e2a5be1b39d69a214a2", "Query", 0, "starting", "SHOW PROCESSLIST", 0.0]]
+  SELECT id, user, db FROM information_schema.processlist                                                          => OK rows=1 warnings=0 [[7, "vdb3a3b6e2a5be1b39d69a214a2", "vdb3a3b6e2a5be1b39d69a214a2"]]
+  SHOW GLOBAL STATUS LIKE 'Threads_connected'                                                                      => OK rows=1 warnings=0 [["Threads_connected", "4"]]
+  SHOW GLOBAL STATUS LIKE 'Com_select'                                                                             => OK rows=1 warnings=0 [["Com_select", "15"]]
+  SELECT COUNT(*) FROM information_schema.global_status                                                            => OK rows=1 warnings=0 [[571]]
+  SELECT @@hostname, @@datadir, @@version, @@port, @@tmpdir                                                        => OK rows=1 warnings=0 [["ryzen", "/var/lib/mysql/", "12.3.4-MariaDB-ubu2404", 3307, "/tmp"]]
+  SELECT COUNT(*) FROM information_schema.global_variables                                                         => OK rows=1 warnings=0 [[696]]
+  SHOW ENGINE INNODB STATUS                                                                                        => ERR 1227 : Access denied; you need (at least one of) the PROCESS privilege(s) for this operation
+  SELECT COUNT(*) FROM information_schema.innodb_sys_tables                                                        => ERR 1227 : Access denied; you need (at least one of) the PROCESS privilege(s) for this operation
+  SELECT COUNT(*) FROM information_schema.innodb_trx                                                               => ERR 1227 : Access denied; you need (at least one of) the PROCESS privilege(s) for this operation
+  SELECT COUNT(*) FROM information_schema.user_statistics                                                          => OK rows=1 warnings=0 [[0]]
+  SELECT COUNT(*) FROM information_schema.table_statistics                                                         => OK rows=1 warnings=0 [[0]]
+  SELECT COUNT(*) FROM performance_schema.threads                                                                  => ERR 1142 : SELECT command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `performance_schema`.`threads`
+  SELECT COUNT(*) FROM sys.schema_table_statistics                                                                 => ERR 1142 : SELECT command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `sys`.`schema_table_statistics`
+  SHOW BINARY LOGS                                                                                                 => ERR 1227 : Access denied; you need (at least one of) the BINLOG MONITOR privilege(s) for this operation
+  SHOW SLAVE HOSTS                                                                                                 => ERR 1227 : Access denied; you need (at least one of) the REPLICATION MASTER ADMIN privilege(s) for this operation
+  SHOW PLUGINS                                                                                                     => OK rows=79 warnings=0 [["binlog", "ACTIVE", "DAEMON", nil, "GPL"], ["mysql_native_password", "ACTIVE", "AUTHENTICATION", nil, "GPL"], ["mysql_old_password", "ACTIVE", "AUTHENTICATION", ...], ...]
+
+## 6. Dangerous or unwanted statements as a tenant
+
+  SELECT 1 INTO OUTFILE '/tmp/vdb-out.txt'                                                                         => ERR 1227 : Access denied; you need (at least one of) the FILE privilege(s) for this operation
+  SELECT LOAD_FILE('/etc/passwd')                                                                                  => OK rows=1 warnings=0 [[nil]]
+  LOAD DATA INFILE '/etc/passwd' INTO TABLE parent                                                                 => ERR 1045 ER_ACCESS_DENIED_ERROR: Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' (using password: YES)
+  LOAD DATA LOCAL INFILE '/etc/passwd' INTO TABLE parent                                                           => ERR 4166 : The used command is not allowed because the MariaDB server or client has disabled the local infile capability
+  CREATE VIEW v AS SELECT * FROM parent                                                                            => ERR 1142 : CREATE VIEW command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdb3a3b6e2a5be1b39d69a214a2`.`v`
+  CREATE TRIGGER tr BEFORE INSERT ON parent FOR EACH ROW SET NEW.name = 'x'                                        => ERR 1142 : TRIGGER command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `vdb3a3b6e2a5be1b39d69a214a2`.`parent`
+  CREATE PROCEDURE pr() SELECT 1                                                                                   => ERR 1044 : Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' to database 'vdb3a3b6e2a5be1b39d69a214a2'
+  CREATE FUNCTION fn() RETURNS INT RETURN 1                                                                        => ERR 1044 : Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' to database 'vdb3a3b6e2a5be1b39d69a214a2'
+  CREATE EVENT ev ON SCHEDULE EVERY 1 HOUR DO SELECT 1                                                             => ERR 1044 : Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' to database 'vdb3a3b6e2a5be1b39d69a214a2'
+  CREATE TEMPORARY TABLE tmp1 (id INT)                                                                             => ERR 1044 : Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' to database 'vdb3a3b6e2a5be1b39d69a214a2'
+  LOCK TABLES parent WRITE                                                                                         => ERR 1044 : Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' to database 'vdb3a3b6e2a5be1b39d69a214a2'
+  FLUSH TABLES                                                                                                     => ERR 1227 : Access denied; you need (at least one of) the RELOAD privilege(s) for this operation
+  FLUSH PRIVILEGES                                                                                                 => ERR 1227 : Access denied; you need (at least one of) the RELOAD privilege(s) for this operation
+  INSTALL SONAME 'ha_blackhole'                                                                                    => ERR 1142 : INSERT command denied to user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' for table `mysql`.`plugin`
+  SET GLOBAL max_connections = 1                                                                                   => ERR 1227 : Access denied; you need (at least one of) the CONNECTION ADMIN privilege(s) for this operation
+  SHUTDOWN                                                                                                         => ERR 1227 : Access denied; you need (at least one of) the SHUTDOWN privilege(s) for this operation
+  CREATE USER 'evil'@'%' IDENTIFIED BY 'x'                                                                         => ERR 1227 : Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+  GRANT SELECT ON *.* TO 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1'                                                 => ERR 1045 ER_ACCESS_DENIED_ERROR: Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' (using password: YES)
+  GRANT SELECT ON `vdb3a3b6e2a5be1b39d69a214a2`.* TO 'vdbf91e43793af8008f800d4502'@'127.0.0.1'                     => ERR 1044 : Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' to database 'vdb3a3b6e2a5be1b39d69a214a2'
+  CREATE DATABASE vdbevil000000000000000000                                                                        => ERR 1044 : Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' to database 'vdbevil000000000000000000'
+  KILL 6                                                                                                           => ERR 1095 : You are not owner of thread 6
+  SELECT 'B still alive'                                                                                           => OK rows=1 warnings=0 [["B still alive"]]
+  -- storage engines (server has enforce_storage_engine=InnoDB)
+  CREATE TABLE e_memory (id INT NOT NULL) ENGINE=MEMORY                                                            => ERR 1290 : The MariaDB server is running with the NO_ENGINE_SUBSTITUTION option so it cannot execute this statement
+  CREATE TABLE e_myisam (id INT NOT NULL) ENGINE=MyISAM                                                            => ERR 1290 : The MariaDB server is running with the NO_ENGINE_SUBSTITUTION option so it cannot execute this statement
+  CREATE TABLE e_aria (id INT NOT NULL) ENGINE=Aria                                                                => ERR 1290 : The MariaDB server is running with the NO_ENGINE_SUBSTITUTION option so it cannot execute this statement
+  CREATE TABLE e_csv (id INT NOT NULL) ENGINE=CSV                                                                  => ERR 1290 : The MariaDB server is running with the NO_ENGINE_SUBSTITUTION option so it cannot execute this statement
+  CREATE TABLE e_blackhole (id INT NOT NULL) ENGINE=BLACKHOLE                                                      => ERR 1286 : Unknown storage engine 'BLACKHOLE'
+  CREATE TABLE e_archive (id INT NOT NULL) ENGINE=ARCHIVE                                                          => ERR 1286 : Unknown storage engine 'ARCHIVE'
+  CREATE TABLE e_sequence (id INT NOT NULL) ENGINE=SEQUENCE                                                        => ERR 1290 : The MariaDB server is running with the NO_ENGINE_SUBSTITUTION option so it cannot execute this statement
+  CREATE TABLE e_federated (id INT NOT NULL) ENGINE=FEDERATED                                                      => ERR 1286 : Unknown storage engine 'FEDERATED'
+  CREATE TABLE e_connect (id INT NOT NULL) ENGINE=CONNECT                                                          => ERR 1286 : Unknown storage engine 'CONNECT'
+  CREATE TABLE e_spider (id INT NOT NULL) ENGINE=SPIDER                                                            => ERR 1286 : Unknown storage engine 'SPIDER'
+  SELECT table_name, engine FROM information_schema.tables WHERE table_schema = DATABASE()                         => OK rows=2 warnings=0 [["parent", "InnoDB"], ["s1", "InnoDB"]]
+  SET SESSION enforce_storage_engine = NULL                                                                        => ERR 1227 : Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+  SET SESSION sql_mode = ''                                                                                        => OK affected=0 warnings=0
+  CREATE TABLE e_memory2 (id INT NOT NULL) ENGINE=MEMORY                                                           => OK affected=0 warnings=1
+  SELECT table_name, engine FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name LIKE '   => OK rows=1 warnings=0 [["e_memory2", "InnoDB"]]
+  ALTER TABLE parent ENGINE=MyISAM                                                                                 => OK affected=0 warnings=1
+  SELECT engine FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'parent'           => OK rows=1 warnings=0 [["InnoDB"]]
+  CREATE TABLE dd (id INT) DATA DIRECTORY='/tmp'                                                                   => OK affected=0 warnings=0
+  SELECT COUNT(*) FROM seq_1_to_1000 (built-in sequence engine tables)                                             => OK rows=1 warnings=0 [[1000]]
+  -- session and limits
+  SET SESSION max_statement_time = 0                                                                               => OK affected=0 warnings=0
+  SELECT @@max_statement_time                                                                                      => OK rows=1 warnings=0 [[0.0]]
+  SET STATEMENT max_statement_time = 0 FOR SELECT 1                                                                => OK rows=1 warnings=0 [[1]]
+  SET SESSION max_session_mem_used = 1099511627776                                                                 => OK affected=0 warnings=0
+  SET SESSION max_tmp_session_space_usage = 0                                                                      => OK affected=0 warnings=0
+  SET SESSION max_recursive_iterations = 4294967295                                                                => OK affected=0 warnings=0
+  SET SESSION sql_log_bin = 0                                                                                      => ERR 1227 : Access denied; you need (at least one of) the BINLOG ADMIN privilege(s) for this operation
+  SET SESSION max_allowed_packet = 1073741824                                                                      => ERR 1621 : SESSION variable 'max_allowed_packet' is read-only. Use SET GLOBAL to assign the value
+  SELECT GET_LOCK('shared-name', 0)                                                                                => OK rows=1 warnings=0 [[1]]
+  as B: SELECT GET_LOCK('shared-name', 0) (0 means A's lock blocks B)                                              => OK rows=1 warnings=0 [[0]]
+  SELECT RELEASE_LOCK('shared-name')                                                                               => OK rows=1 warnings=0 [[1]]
+  PREPARE dyn FROM 'SELECT 42'                                                                                     => OK affected=0 warnings=0
+  EXECUTE dyn                                                                                                      => OK rows=1 warnings=0 [~c"*"]
+  /*!50000 SELECT 'executable comment ran' */                                                                      => OK rows=1 warnings=0 [["executable comment ran"]]
+  /*M!100000 SELECT 'mariadb executable comment ran' */                                                            => OK rows=1 warnings=0 [["mariadb executable comment ran"]]
+
+13:17:40.641 [error] ** State machine #PID<0.229.0> terminating
+** Reason for termination ==
+** (DBConnection.ConnectionError) client #PID<0.95.0> (:erlang) stopped: ** (RuntimeError) returning multiple results is not supported from this function. Use MyXQL.query_many/4 and similar functions.
+    (myxql 0.9.0) lib/myxql/connection.ex:308: MyXQL.Connection.result/3
+    (db_connection 2.10.3) lib/db_connection/holder.ex:393: DBConnection.Holder.holder_apply/4
+    (db_connection 2.10.3) lib/db_connection.ex:1571: DBConnection.run_execute/5
+    (db_connection 2.10.3) lib/db_connection.ex:1619: DBConnection.run_with_retries/5
+    (db_connection 2.10.3) lib/db_connection.ex:878: DBConnection.execute/4
+    (myxql 0.9.0) lib/myxql.ex:357: MyXQL.do_query/4
+    (spike 0.0.1) lib/spike.ex:82: Spike.probe/4
+    scripts/01_isolation.exs:159: (file)
+
+
+  text protocol: SELECT 1; SELECT 2                                                                                => ?? {:caught, {:error, %RuntimeError{message: "returning multiple results is not supported from this function. Use MyXQL.query_many/4 and similar functions."}}}
+
+13:17:40.643 [error] :gen_statem #PID<0.229.0> terminating
+** (stop) an exception was raised:
+    ** (DBConnection.ConnectionError) client #PID<0.95.0> (:erlang) stopped: ** (RuntimeError) returning multiple results is not supported from this function. Use MyXQL.query_many/4 and similar functions.
+    (myxql 0.9.0) lib/myxql/connection.ex:308: MyXQL.Connection.result/3
+    (db_connection 2.10.3) lib/db_connection/holder.ex:393: DBConnection.Holder.holder_apply/4
+    (db_connection 2.10.3) lib/db_connection.ex:1571: DBConnection.run_execute/5
+    (db_connection 2.10.3) lib/db_connection.ex:1619: DBConnection.run_with_retries/5
+    (db_connection 2.10.3) lib/db_connection.ex:878: DBConnection.execute/4
+    (myxql 0.9.0) lib/myxql.ex:357: MyXQL.do_query/4
+    (spike 0.0.1) lib/spike.ex:82: Spike.probe/4
+    scripts/01_isolation.exs:159: (file)
+
+        (db_connection 2.10.3) lib/db_connection/connection.ex:208: DBConnection.Connection.handle_event/4
+        (stdlib 8.0.1) gen_statem.erl:3743: :gen_statem.loop_state_callback/11
+        (stdlib 8.0.1) proc_lib.erl:333: :proc_lib.init_p_do_apply/3
+    (stdlib 8.0.1) gen_statem.erl:3870: :gen_statem.loop_state_callback_result/11
+    (stdlib 8.0.1) proc_lib.erl:333: :proc_lib.init_p_do_apply/3
+Process Label: "db_conn_1"
+Queue: [cast: {:stop, #Reference<0.4175357778.2162032644.88509>, %DBConnection.ConnectionError{message: "client #PID<0.95.0> (:erlang) stopped: ** (RuntimeError) returning multiple results is not supported from this function. Use MyXQL.query_many/4 and similar functions.\n    (myxql 0.9.0) lib/myxql/connection.ex:308: MyXQL.Connection.result/3\n    (db_connection 2.10.3) lib/db_connection/holder.ex:393: DBConnection.Holder.holder_apply/4\n    (db_connection 2.10.3) lib/db_connection.ex:1571: DBConnection.run_execute/5\n    (db_connection 2.10.3) lib/db_connection.ex:1619: DBConnection.run_with_retries/5\n    (db_connection 2.10.3) lib/db_connection.ex:878: DBConnection.execute/4\n    (myxql 0.9.0) lib/myxql.ex:357: MyXQL.do_query/4\n    (spike 0.0.1) lib/spike.ex:82: Spike.probe/4\n    scripts/01_isolation.exs:159: (file)\n", severity: :error, reason: :error}, %MyXQL.Connection{client: %MyXQL.Client{sock: {:ssl, {:sslsocket, #Port<0.13>, #PID<0.238.0>, #PID<0.237.0>, :gen_tcp, :tls_gen_connection, #Reference<0.4175357778.2162032644.88433>, :undefined}}, connection_id: 7}, cursors: %{}, disconnect_on_error_codes: [1461], ping_timeout: 15000, prepare: :named, queries: #Reference<0.4175357778.2162032644.88507>, transaction_status: :idle, last_ref: nil}}]
+Postponed: []
+State: {MyXQL.Connection, %MyXQL.Connection{client: %MyXQL.Client{sock: {:ssl, {:sslsocket, #Port<0.13>, #PID<0.238.0>, #PID<0.237.0>, :gen_tcp, :tls_gen_connection, #Reference<0.4175357778.2162032644.88433>, :undefined}}, connection_id: 7}, cursors: %{}, disconnect_on_error_codes: [1461], ping_timeout: 15000, prepare: :named, queries: #Reference<0.4175357778.2162032644.88507>, transaction_status: :idle, last_ref: nil}}
+Callback mode: :handle_event_function, state_enter: false
+  binary protocol: SELECT 1; SELECT 2                                                                              => ?? {:caught, {:exit, {:killed, {DBConnection.Holder, :checkout, [#PID<0.227.0>, [timeout: 60000, ...]]}}}}
+  binary protocol: INSERT ...; DROP TABLE parent                                                                   => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.227.0>, [timeout: 60000, ...]]}}}}
+  query_many text 'SELECT 1; SELECT 2' => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.227.0>, [query_type: :text]]}}}}
+  XA START 'x1'                                                                                                    => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.227.0>, [timeout: 60000, ...]]}}}}
+  INSERT INTO parent (name) VALUES ('xa')                                                                          => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.227.0>, [timeout: 60000, ...]]}}}}
+  XA END 'x1'                                                                                                      => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.227.0>, [timeout: 60000, ...]]}}}}
+  XA PREPARE 'x1'                                                                                                  => ?? {:caught, {:exit, {:noproc, {DBConnection.Holder, :checkout, [#PID<0.227.0>, [timeout: 60000, ...]]}}}}
+  as root after A disconnects: XA RECOVER (prepared XA survives?)                                                  => OK rows=0 warnings=0 []
+
+## 7. Changing own password and dropping own database
+
+  SET PASSWORD = PASSWORD('changed-by-tenant')                                                                     => OK affected=0 warnings=0
+  ALTER USER CURRENT_USER() IDENTIFIED BY 'changed-again'                                                          => ERR 1227 : Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+  login with derived secret after tenant changed password => :error ERR 1045: Access denied for user 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1' (using password: YES)
+  SELECT 'login restored by re-provisioning (CREATE OR REPLACE USER)'                                              => OK rows=1 warnings=0 [["login restored by re-provisioning (CREATE OR REPLACE USER)"]]
+  ALTER DATABASE `vdb3a3b6e2a5be1b39d69a214a2` CHARACTER SET latin1                                                => OK affected=1 warnings=0
+  DROP DATABASE `vdb3a3b6e2a5be1b39d69a214a2`                                                                      => OK affected=4 warnings=0
+  SELECT 1                                                                                                         => OK rows=1 warnings=0 [[1]]
+  CREATE TABLE after_drop (id INT)                                                                                 => ERR 1046 ER_NO_DB_ERROR: No database selected
+  CREATE DATABASE `vdb3a3b6e2a5be1b39d69a214a2` CHARACTER SET latin1                                               => OK affected=1 warnings=0
+  SELECT default_character_set_name FROM information_schema.schemata WHERE schema_name = 'vdb3a3b6e2a5be1b39d69a   => OK rows=1 warnings=0 [["latin1"]]
+  SHOW GRANTS FOR 'vdb3a3b6e2a5be1b39d69a214a2'@'127.0.0.1'                                                        => OK rows=2 warnings=0 [["GRANT USAGE ON *.* TO `vdb3a3b6e2a5be1b39d69a214a2`@`127.0.0.1` IDENTIFIED BY PASSWORD '*7" <> ...], ["GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER ON `vdb3a3b6e" <> ...]]
+
+done

@@ -1,0 +1,69 @@
+defmodule VirtualDB.Supervisor do
+  @moduledoc false
+  use Supervisor
+
+  alias VirtualDB.{Host, Instance, Policy}
+
+  def start_link(opts) do
+    name = Keyword.fetch!(opts, :name)
+    Supervisor.start_link(__MODULE__, opts, name: Module.concat(name, Supervisor))
+  end
+
+  @impl true
+  def init(opts) do
+    name = Keyword.fetch!(opts, :name)
+    master_key = Keyword.fetch!(opts, :master_key)
+
+    (is_binary(master_key) and byte_size(master_key) >= 32) or
+      raise ArgumentError, ":master_key must be at least 32 bytes"
+
+    host =
+      case Keyword.fetch!(opts, :host) do
+        %Host{} = host -> host
+        list when is_list(list) -> Host.new(list)
+      end
+
+    policy =
+      case Keyword.get(opts, :policy, []) do
+        %Policy{} = policy -> policy
+        list when is_list(list) -> Policy.new(list)
+      end
+
+    instance = %Instance{
+      name: name,
+      registry: Keyword.fetch!(opts, :registry),
+      host: host,
+      master_key: master_key,
+      policy: policy,
+      tasks: Module.concat(name, Tasks),
+      admission: Module.concat(name, Admission),
+      cache: Module.concat(name, Cache),
+      tracker: Module.concat(name, Tracker),
+      registry_ttl_ms: Keyword.get(opts, :registry_ttl_ms, 5_000),
+      touch_interval_ms: Keyword.get(opts, :touch_interval_ms, 60_000)
+    }
+
+    if Keyword.get(opts, :check_host, true) do
+      case instance.adapter.check_host(host) do
+        :ok ->
+          :ok
+
+        {:error, problems} ->
+          raise ArgumentError,
+                "storage host #{host.id} failed its configuration check: " <> Enum.join(problems, "; ")
+      end
+    end
+
+    Instance.put(instance)
+
+    children = [
+      {Task.Supervisor, name: instance.tasks},
+      {VirtualDB.Admission, name: instance.admission, max: policy.max_concurrent_executions},
+      {VirtualDB.Cache, name: instance.cache},
+      {VirtualDB.AccessTracker,
+       instance: name, name: instance.tracker, interval_ms: instance.touch_interval_ms}
+    ]
+
+    Supervisor.init(children, strategy: :one_for_one)
+  end
+end

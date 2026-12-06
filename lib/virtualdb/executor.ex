@@ -1,0 +1,238 @@
+defmodule VirtualDB.Executor do
+  @moduledoc false
+  # Runs tenant statements with a deadline, cancellation and honest outcomes.
+  #
+  # The work happens in a supervised task that owns the connection. The caller
+  # waits for it. On deadline the caller asks the storage host to stop the
+  # statement, gives the task a moment to report what the server said, and only
+  # then kills the session. What is reported depends on what is actually known:
+  #
+  #   * the server confirmed the statement was interrupted  -> :timeout
+  #   * a read lost its connection                          -> :timeout / :unavailable
+  #   * a write, DDL or COMMIT lost its response            -> :outcome_unknown
+  #
+  # Nothing is ever replayed.
+
+  alias VirtualDB.{Admission, Error, Instance}
+
+  @type kind :: :read | :write | :ddl
+  @type outcome :: {:ok, [VirtualDB.Result.t()]} | {:error, Error.t()} | {:login_refused, integer()}
+
+  @busy_codes [1040, 1203, 1226]
+  @login_codes [1044, 1045, 1049, 4151]
+  @killed_codes [1927]
+
+  @spec run(
+          Instance.t(),
+          VirtualDB.Registry.Record.t(),
+          :single | :batch | :transaction,
+          [{String.t(), [term()]}],
+          kind(),
+          map()
+        ) :: outcome()
+  def run(%Instance{} = instance, record, mode, statements, kind, limits) do
+    busy_until = System.monotonic_time(:millisecond) + instance.policy.busy_wait_ms
+    attempt(instance, record, mode, statements, kind, limits, busy_until)
+  end
+
+  defp attempt(instance, record, mode, statements, kind, limits, busy_until) do
+    caller = self()
+    tag = make_ref()
+    name = record.physical_name
+    secret = Instance.secret(instance, record)
+
+    task =
+      Task.Supervisor.async_nolink(instance.tasks, fn ->
+        case Admission.acquire(instance.admission) do
+          :ok ->
+            try do
+              instance.adapter.execute(
+                instance.host,
+                name,
+                secret,
+                mode,
+                statements,
+                limits,
+                &send(caller, {tag, &1})
+              )
+            after
+              Admission.release(instance.admission)
+            end
+
+          :full ->
+            :full
+        end
+      end)
+
+    result =
+      case Task.yield(task, limits.timeout_ms) do
+        {:ok, result} -> result
+        {:exit, _reason} -> :crashed
+        nil -> on_deadline(instance, task, tag, kind, limits)
+      end
+
+    flush(tag)
+
+    case result do
+      :busy_retry ->
+        retry(instance, record, mode, statements, kind, limits, busy_until)
+
+      :full ->
+        retry(instance, record, mode, statements, kind, limits, busy_until)
+
+      {:error, %{phase: :connect, error: {:engine, code, _}}} when code in @busy_codes ->
+        retry(instance, record, mode, statements, kind, limits, busy_until)
+
+      {:error, %{phase: :connect, error: {:engine, code, _}}} when code in @login_codes ->
+        {:login_refused, code}
+
+      {:error, %{} = failure} ->
+        {:error, classify(failure, mode, kind, name)}
+
+      {:ok, results} ->
+        {:ok, results}
+
+      {:deadline, error} ->
+        {:error, error}
+
+      :crashed ->
+        {:error, Error.new(:internal_error, "the request failed unexpectedly")}
+    end
+  end
+
+  defp retry(instance, record, mode, statements, kind, limits, busy_until) do
+    if System.monotonic_time(:millisecond) < busy_until do
+      Process.sleep(15 + :rand.uniform(35))
+      attempt(instance, record, mode, statements, kind, limits, busy_until)
+    else
+      {:error, Error.new(:busy, "the database is busy with another request; try again shortly")}
+    end
+  end
+
+  # ---- deadline ----------------------------------------------------------
+
+  defp on_deadline(instance, task, tag, kind, limits) do
+    connection_id =
+      receive do
+        {^tag, id} -> id
+      after
+        0 -> nil
+      end
+
+    cond do
+      connection_id == nil ->
+        # Login had not completed, so no statement was sent. Killing the task closes its socket.
+        case Task.shutdown(task, :brutal_kill) do
+          {:ok, result} -> result
+          _ -> {:deadline, timeout_error()}
+        end
+
+      true ->
+        _ = instance.adapter.cancel(instance.host, connection_id, :query)
+
+        case Task.yield(task, limits.cancel_grace_ms) do
+          {:ok, result} ->
+            # The server answered: either it finished after all, or it reports the interruption.
+            result
+
+          {:exit, _} ->
+            {:deadline, unknown_or_timeout(kind)}
+
+          nil ->
+            _ = instance.adapter.cancel(instance.host, connection_id, :connection)
+
+            case Task.shutdown(task, :brutal_kill) do
+              {:ok, result} -> result
+              _ -> {:deadline, unknown_or_timeout(kind)}
+            end
+        end
+    end
+  end
+
+  defp timeout_error, do: Error.new(:timeout, "the statement exceeded its time limit and was stopped")
+
+  defp unknown_or_timeout(:read), do: timeout_error()
+
+  defp unknown_or_timeout(_),
+    do:
+      Error.new(
+        :outcome_unknown,
+        "the time limit was exceeded and the server did not confirm whether the change was applied; check before retrying"
+      )
+
+  # ---- classification ----------------------------------------------------
+
+  defp classify(%{phase: :connect, error: {:network, _}}, _mode, _kind, _name),
+    do: Error.new(:unavailable, "the storage host could not be reached")
+
+  defp classify(%{phase: :connect, error: {:engine, code, _}}, _mode, _kind, _name),
+    do: Error.new(:unavailable, "the storage host refused the connection", code)
+
+  # The session was killed or the connection dropped while a statement was in flight.
+  defp classify(%{phase: phase, error: error}, mode, kind, _name)
+       when elem(error, 0) == :network or (elem(error, 0) == :engine and elem(error, 1) in @killed_codes) do
+    cond do
+      phase == :commit ->
+        Error.new(
+          :outcome_unknown,
+          "the connection was lost during COMMIT; the transaction may or may not have been applied"
+        )
+
+      mode == :transaction ->
+        Error.new(:unavailable, "the connection was lost before COMMIT; the transaction was not applied")
+
+      kind == :read ->
+        Error.new(:unavailable, "the connection was lost while reading")
+
+      true ->
+        Error.new(
+          :outcome_unknown,
+          "the connection was lost before the server confirmed the change; it may or may not have been applied"
+        )
+    end
+  end
+
+  defp classify(%{phase: :commit, error: {:engine, code, message}}, _mode, _kind, name)
+       when code in [1317, 1969] do
+    Error.new(:outcome_unknown, "COMMIT was interrupted: " <> sanitize(message, name), code)
+  end
+
+  defp classify(%{phase: phase, error: {:engine, code, message}}, mode, _kind, name) do
+    prefix =
+      case {mode, phase} do
+        {:transaction, {:statement, i}} -> "statement #{i + 1} failed and the transaction was rolled back: "
+        {:transaction, :commit} -> "COMMIT failed and the transaction was rolled back: "
+        _ -> ""
+      end
+
+    Error.new(category(code, message), prefix <> sanitize(message, name), code)
+  end
+
+  defp category(code, _) when code in [1044, 1045, 1142, 1143, 1227, 1370], do: :forbidden
+  defp category(code, _) when code in [1317, 1969, 3024], do: :timeout
+  defp category(code, _) when code in [1205, 1213], do: :conflict
+  defp category(code, _) when code in [201, 202, 1114, 1153], do: :quota_exceeded
+  defp category(code, _) when code in @busy_codes, do: :busy
+
+  defp category(1290, message),
+    do: if(message =~ "max-session-mem-used", do: :quota_exceeded, else: :invalid_sql)
+
+  defp category(_, _), do: :invalid_sql
+
+  @doc false
+  # Engine messages name the physical database and account. Agents see neither.
+  def sanitize(message, name) do
+    message
+    |> String.replace(~r/'#{name}'@'[^']*'/, "the current account")
+    |> String.replace(~r/`#{name}`\./, "")
+    |> String.replace(name, "this database")
+  end
+
+  defp flush(tag) do
+    receive do
+      {^tag, _} -> flush(tag)
+    after
+      0 -> :ok
+    end
+  end
+end
