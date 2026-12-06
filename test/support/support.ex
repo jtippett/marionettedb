@@ -45,7 +45,13 @@ defmodule VirtualDB.TestSupport do
   def direct(instance_name, db) do
     instance = Instance.fetch!(instance_name)
     record = record(instance_name, db)
-    Conn.connect(instance.host, record.physical_name, Instance.secret(instance, record), record.physical_name)
+
+    Conn.connect(
+      instance.host,
+      record.physical_name,
+      elem(Instance.secret(instance, record), 1),
+      record.physical_name
+    )
   end
 
   @doc "Runs raw SQL directly as the tenant and returns the adapter's result."

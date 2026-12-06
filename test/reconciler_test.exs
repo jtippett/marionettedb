@@ -39,6 +39,7 @@ defmodule VirtualDB.ReconcilerTest do
           tenant_id: ctx.tenant_id,
           external_key: key,
           host_id: instance.host.id,
+          key_id: instance.key_id,
           physical_name: Credentials.new_physical_name(),
           created_at: DateTime.add(DateTime.utc_now(), -3600, :second)
         },
@@ -72,7 +73,7 @@ defmodule VirtualDB.ReconcilerTest do
 
     test "a worker that died after creating everything but before publishing", c do
       record = insert_record(c.instance, c.ctx, "late", %{})
-      secret = Instance.secret(c.instance, record)
+      secret = elem(Instance.secret(c.instance, record), 1)
       :ok = c.instance.adapter.provision(c.instance.host, record.physical_name, secret, 30)
       assert findings(c.instance, record.physical_name) == [stalled_provisioning: :repaired]
       assert {:ok, _} = VirtualDB.open(c.ctx, "late")

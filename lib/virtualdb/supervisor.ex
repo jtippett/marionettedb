@@ -2,7 +2,7 @@ defmodule VirtualDB.Supervisor do
   @moduledoc false
   use Supervisor
 
-  alias VirtualDB.{Host, Instance, Policy}
+  alias VirtualDB.{Credentials, Host, Instance, Policy}
 
   def start_link(opts) do
     name = Keyword.fetch!(opts, :name)
@@ -16,6 +16,11 @@ defmodule VirtualDB.Supervisor do
 
     (is_binary(master_key) and byte_size(master_key) >= 32) or
       raise ArgumentError, ":master_key must be at least 32 bytes"
+
+    previous = Keyword.get(opts, :previous_master_keys, [])
+
+    (is_list(previous) and Enum.all?(previous, &(is_binary(&1) and byte_size(&1) >= 32))) or
+      raise ArgumentError, ":previous_master_keys must be a list of keys of at least 32 bytes"
 
     host =
       case Keyword.fetch!(opts, :host) do
@@ -34,6 +39,8 @@ defmodule VirtualDB.Supervisor do
       registry: Keyword.fetch!(opts, :registry),
       host: host,
       master_key: master_key,
+      key_id: Credentials.key_id(master_key),
+      keys: Map.new([master_key | previous], &{Credentials.key_id(&1), &1}),
       policy: policy,
       tasks: Module.concat(name, Tasks),
       admission: Module.concat(name, Admission),

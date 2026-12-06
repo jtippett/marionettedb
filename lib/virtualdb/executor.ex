@@ -36,8 +36,21 @@ defmodule VirtualDB.Executor do
   end
 
   defp attempt(instance, record, mode, statements, kind, limits, busy_until) do
+    case Instance.secret(instance, record) do
+      {:ok, secret} ->
+        attempt(instance, record, secret, mode, statements, kind, limits, busy_until)
+
+      {:error, :unknown_key} ->
+        {:error,
+         Error.new(
+           :unavailable,
+           "this server has not been given the master key that protects this database"
+         )}
+    end
+  end
+
+  defp attempt(instance, record, secret, mode, statements, kind, limits, busy_until) do
     name = record.physical_name
-    secret = Instance.secret(instance, record)
 
     result =
       with_deadline(instance, kind, limits, fn on_connected ->

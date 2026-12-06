@@ -72,6 +72,7 @@ defmodule VirtualDBTest do
         tenant_id: ctx.tenant_id,
         external_key: "stalled",
         host_id: instance.host.id,
+        key_id: instance.key_id,
         physical_name: VirtualDB.Credentials.new_physical_name(),
         created_at: DateTime.add(DateTime.utc_now(), -60, :second)
       }

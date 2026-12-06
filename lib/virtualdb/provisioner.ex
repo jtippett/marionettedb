@@ -26,6 +26,7 @@ defmodule VirtualDB.Provisioner do
         external_key: key,
         host_id: instance.host.id,
         physical_name: Credentials.new_physical_name(),
+        key_id: instance.key_id,
         created_at: DateTime.utc_now()
       }
 
@@ -71,8 +72,8 @@ defmodule VirtualDB.Provisioner do
     started = System.monotonic_time()
 
     with :ok <- provision(instance, record, false),
-         :ok <-
-           instance.adapter.verify(instance.host, record.physical_name, Instance.secret(instance, record)),
+         {:ok, secret} <- Instance.secret(instance, record),
+         :ok <- instance.adapter.verify(instance.host, record.physical_name, secret),
          {:ok, ready} <-
            Instance.registry(instance, :update, [
              record.id,
@@ -103,13 +104,9 @@ defmodule VirtualDB.Provisioner do
     policy = instance.policy
     seconds = div(max(policy.query_timeout_ms, policy.transaction_timeout_ms), 1000) + 5
 
-    instance.adapter.provision(
-      instance.host,
-      record.physical_name,
-      Instance.secret(instance, record),
-      seconds,
-      locked?
-    )
+    with {:ok, secret} <- Instance.secret(instance, record) do
+      instance.adapter.provision(instance.host, record.physical_name, secret, seconds, locked?)
+    end
   end
 
   defp await(instance, tenant_id, key, deadline) do

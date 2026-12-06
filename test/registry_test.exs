@@ -14,6 +14,7 @@ defmodule VirtualDB.RegistryTest do
       tenant_id: tenant,
       external_key: key,
       host_id: "h",
+      key_id: "k1",
       physical_name: VirtualDB.Credentials.new_physical_name(),
       created_at: DateTime.utc_now()
     }

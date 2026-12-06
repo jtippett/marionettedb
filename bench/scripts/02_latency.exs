@@ -11,7 +11,7 @@ write = fn {ctx, db} -> VirtualDB.query(db, ctx, "INSERT INTO t2 (k, body) VALUE
 # The same read with no gateway: log in as the tenant, prepare, execute, fetch, close.
 raw = fn {_ctx, db} ->
   {:ok, record} = VirtualDB.Instance.registry(instance, :fetch_by_id, [db.id])
-  secret = VirtualDB.Instance.secret(instance, record)
+  secret = elem(VirtualDB.Instance.secret(instance, record), 1)
 
   fn _ ->
     case Conn.connect(instance.host, record.physical_name, secret, record.physical_name) do
@@ -28,7 +28,7 @@ end
 
 connect_only = fn {_ctx, db} ->
   {:ok, record} = VirtualDB.Instance.registry(instance, :fetch_by_id, [db.id])
-  secret = VirtualDB.Instance.secret(instance, record)
+  secret = elem(VirtualDB.Instance.secret(instance, record), 1)
 
   fn _ ->
     with {:ok, conn} <- Conn.connect(instance.host, record.physical_name, secret, record.physical_name) do

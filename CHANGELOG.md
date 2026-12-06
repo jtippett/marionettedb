@@ -1,0 +1,21 @@
+# Changelog
+
+## 0.1.0
+
+First release. For trying out, not for production.
+
+- One MariaDB database and one restricted account per key, created on demand by `VirtualDB.open/3`.
+- `VirtualDB.query/5`, `transaction/4` and `describe/2`: prepared statements only, one short-lived connection per request, deadlines with server-side cancellation, and results bounded by rows and bytes.
+- A statement filter for what grants cannot block, fuzzed against the real server.
+- Soft quotas on size and table count.
+- Administration: inventory, schema inspection, read-only SQL across databases, suspend, resume, delete with a retention period, restore, export, and a reconciler.
+- Tenant passwords derived from a master key, with rotation of one database's password and of the master key.
+- Audit of every privileged read and operation.
+- Verified TLS to the storage host by default.
+
+Known limits:
+
+- Requires MariaDB 12.3 and pins `myxql` to 0.9.0, because the adapter uses its low-level client.
+- One storage host per instance.
+- Every request logs in, which caps a host at roughly 2,000 to 3,000 requests per second.
+- Tested with two gateway nodes in one process, not across machines.

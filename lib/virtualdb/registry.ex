@@ -25,6 +25,8 @@ defmodule VirtualDB.Registry do
       :size_bytes,
       :allocated_bytes,
       :stats_at,
+      # Which master key made the current password. See VirtualDB.Credentials.key_id/1.
+      :key_id,
       credential_version: 1,
       state: :provisioning,
       generation: 1
@@ -63,6 +65,7 @@ defmodule VirtualDB.Registry do
 
     * `:state` - a state or a list of states. Without it, deleted records are included.
     * `:tenant_id`, `:host_id`, `:physical_name` - exact matches.
+    * `:key_id_not` - records whose `key_id` differs from this one.
     * `:purge_due` - a `DateTime`; records whose `purge_after` is at or before it.
     * `:limit` (default 100) and `:after` (a cursor from an earlier page).
   """

@@ -9,10 +9,13 @@ defmodule VirtualDB.Instance do
     :host,
     :master_key,
     :policy,
+    :key_id,
     :tasks,
     :admission,
     :cache,
     :tracker,
+    # Every master key this node holds, by id: the current one and any previous ones.
+    keys: %{},
     adapter: VirtualDB.Adapter.MariaDB,
     audit: {VirtualDB.Audit.Telemetry, nil},
     export_destinations: %{},
@@ -40,13 +43,19 @@ defmodule VirtualDB.Instance do
     :exit, reason -> raise VirtualDB.RegistryError, operation: fun, reason: reason
   end
 
-  def secret(%__MODULE__{} = instance, record) do
-    VirtualDB.Credentials.derive(
-      instance.master_key,
-      record.host_id,
-      record.physical_name,
-      record.credential_version
-    )
+  @doc """
+  The password of a record's account. `{:error, :unknown_key}` when it was made
+  with a master key this node was not given.
+  """
+  def secret(%__MODULE__{keys: keys}, record) do
+    case Map.fetch(keys, record.key_id) do
+      {:ok, key} ->
+        {:ok,
+         VirtualDB.Credentials.derive(key, record.host_id, record.physical_name, record.credential_version)}
+
+      :error ->
+        {:error, :unknown_key}
+    end
   end
 end
 

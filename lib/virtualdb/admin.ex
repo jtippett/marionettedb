@@ -16,7 +16,21 @@ defmodule VirtualDB.Admin do
   """
 
   alias VirtualDB.Admin.Context
-  alias VirtualDB.{Audit, Error, Executor, Export, Filter, Instance, Lifecycle, Reconciler, Schema, Stats}
+
+  alias VirtualDB.{
+    Audit,
+    Error,
+    Executor,
+    Export,
+    Filter,
+    Instance,
+    Lifecycle,
+    Reconciler,
+    Rotation,
+    Schema,
+    Stats
+  }
+
   alias VirtualDB.Registry.Record
 
   @type result(value) :: {:ok, value} | {:error, Error.t()}
@@ -160,9 +174,37 @@ defmodule VirtualDB.Admin do
   def restore(%Context{} = context, id), do: operate(context, :restore, id, &Lifecycle.restore(&1, id))
 
   @doc """
+  Gives a database a new password, for when its credentials may have leaked.
+  Its open sessions are ended, so a write in flight may report `:outcome_unknown`.
+  Nothing else about the database changes.
+  """
+  @spec rotate_credentials(Context.t(), String.t()) :: result(map())
+  def rotate_credentials(%Context{} = context, id),
+    do: operate(context, :rotate_credentials, id, &Rotation.rotate(&1, id))
+
+  @doc """
+  Moves databases off retired master keys: every database whose password was
+  made with a key other than the current `:master_key` gets a new one. Returns
+  `%{rotated:, failed:, remaining:}`; call it again while `remaining` is true.
+
+  `:limit` (default 1,000) bounds one call. A storage host takes about 10 ms
+  per database. See `VirtualDB.Credentials` for the whole procedure.
+  """
+  @spec rotate_outdated(Context.t(), keyword()) :: result(map())
+  def rotate_outdated(%Context{} = context, opts \\ []) do
+    with {:ok, instance} <- authorize(context, :operate) do
+      limit = opts |> Keyword.get(:limit, 1_000) |> max(1)
+
+      Audit.run(instance, context.principal, :rotate_outdated, [], "limit:#{limit}", fn ->
+        {:ok, Rotation.rotate_outdated(instance, limit)}
+      end)
+    end
+  end
+
+  @doc """
   Writes a logical dump of the database to a configured destination and returns
-  `%{location:, tables:, rows:}`. The database is suspended while the export
-  runs. See `VirtualDB.Export`.
+  `%{location:, tables:, rows:, max_statement_bytes:}`. The database stays in
+  use while the export runs. See `VirtualDB.Export`.
   """
   @spec export(Context.t(), String.t(), term()) :: result(map())
   def export(%Context{} = context, id, destination) do
@@ -194,7 +236,21 @@ defmodule VirtualDB.Admin do
                  delete: 3,
                  restore: 2,
                  export: 3,
-                 reconcile: 1
+                 reconcile: 1,
+                 rotate_credentials: 2,
+                 rotate_outdated: 2
+
+  def rotate_credentials(a0, a1) do
+    super(a0, a1)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
+
+  def rotate_outdated(a0, a1) do
+    super(a0, a1)
+  rescue
+    VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+  end
 
   def list(a0, a1) do
     super(a0, a1)
@@ -384,6 +440,8 @@ defmodule VirtualDB.Admin do
       size_bytes: record.size_bytes,
       allocated_bytes: record.allocated_bytes,
       stats_at: record.stats_at,
+      credential_version: record.credential_version,
+      current_key: record.key_id == instance.key_id,
       over_quota: Stats.over(instance.policy, record),
       restricted: instance.policy.quota_action == :restrict and Stats.over(instance.policy, record) != [],
       note: record.last_error

@@ -153,6 +153,23 @@ defmodule VirtualDB.Adapter.MariaDB do
   defp redact(grant),
     do: String.replace(grant, ~r/IDENTIFIED BY PASSWORD '[^']*'/, "IDENTIFIED BY PASSWORD '<redacted>'")
 
+  @doc """
+  Replaces the account's password and nothing else: its lock, limits and grants
+  stay as they are. Sessions already open are ended, so the old password stops
+  being of use at once.
+  """
+  @spec set_password(Host.t(), String.t(), String.t()) :: :ok | {:error, Conn.error()}
+  def set_password(%Host{} = host, name, secret) do
+    check_identity!(name, secret)
+
+    with_service(host, :provisioner, fn conn ->
+      with :ok <- run_all(conn, ["ALTER USER #{account(host, name)} IDENTIFIED BY '#{secret}'"]) do
+        _ = Conn.command(conn, "KILL USER '#{name}'")
+        :ok
+      end
+    end)
+  end
+
   @doc "Refuses new logins and ends every open session of the account. Takes effect for all gateway nodes."
   @spec lock(Host.t(), String.t()) :: :ok | {:error, Conn.error()}
   def lock(%Host{} = host, name) do

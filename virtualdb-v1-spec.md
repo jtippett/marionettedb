@@ -276,7 +276,7 @@ No global privileges, no grant option, no `FILE`, `PROCESS`, replication or admi
 HMAC-SHA256(master_key, host_id || physical_name || credential_version)
 ```
 
-The registry stores only `credential_version`. Rotating one account means incrementing the version and running `ALTER USER`. This removes 100,000 stored secrets and makes provisioning retries idempotent. This is a settled decision: administrative convenience outweighs the concentration of risk. The cost is that the master key is a single high-value secret: it must come from the application's secret store, never appear in logs or crash reports, and have a documented rotation procedure that re-keys every account. Network restriction of the tenant accounts limits what a leaked master key allows.
+The registry stores only `credential_version` and `key_id`, a short public name of the master key that made the password. Rotating one account means incrementing the version and running `ALTER USER`. Replacing the master key means running every node with the new key plus the old one, rotating each account that still names the old key (resumable, about 10 ms each), then removing the old key; a node without the key a record names answers `unavailable` and changes nothing. This removes 100,000 stored secrets and makes provisioning retries idempotent. This is a settled decision: administrative convenience outweighs the concentration of risk. The cost is that the master key is a single high-value secret: it must come from the application's secret store, never appear in logs or crash reports, and have a documented rotation procedure that re-keys every account. Network restriction of the tenant accounts limits what a leaked master key allows.
 
 **Service accounts.** Separate accounts with narrow privileges:
 
@@ -550,7 +550,8 @@ These numbers are from nearly empty databases with short runs. Not yet measured:
    - *The benchmark* found a third: without `TCP_NODELAY`, every multi-statement request stalled twice for 40 ms. Fixing it took transaction p95 from 86 ms to under 5 ms.
    - *TLS* always verifies the server certificate and host name. Turning that off needs an explicit `allow_insecure_tls`.
    - *Known and accepted:* one tenant can still cause another's large read to fail by helping exhaust the server-wide temporary-space limit. It happened twice in 3,169 requests under 32 abusive writers and is reported as `:busy`. Nothing limits a tenant's write rate except the statement deadline and the soft quota.
-   - *Not done:* master-key rotation; a gateway on a separate machine and more than one gateway node; runs of hours; runbooks; example application; Hex packaging; a second review of the changes made since the first.
+   - *Done since:* credential and master-key rotation (`VirtualDB.Admin.rotate_credentials/2`, `rotate_outdated/2`); a runnable quickstart (`examples/quickstart`); Hex package metadata and documentation build.
+   - *Not done:* a gateway on a separate machine and more than one gateway node; runs of hours; runbooks; publishing to Hex; a second review of the changes made since the first.
 
 **After v1:** multiple hosts and placement, idle connection caching, import and cloning, asynchronous export, a PostgreSQL adapter.
 

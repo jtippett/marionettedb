@@ -79,6 +79,7 @@ defmodule VirtualDB.Registry.Memory do
         (cursor == nil or r.id > cursor) and (states == nil or r.state in states) and
           match_opt(opts, :tenant_id, r.tenant_id) and match_opt(opts, :host_id, r.host_id) and
           match_opt(opts, :physical_name, r.physical_name) and
+          Keyword.get(opts, :key_id_not) != r.key_id and
           case Keyword.get(opts, :purge_due) do
             nil -> true
             at -> r.purge_after != nil and DateTime.compare(r.purge_after, at) != :gt

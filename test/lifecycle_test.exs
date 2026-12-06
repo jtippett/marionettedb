@@ -197,7 +197,7 @@ defmodule VirtualDB.LifecycleTest do
 
       text = inspect(rows)
       refute text =~ c.name
-      refute text =~ Instance.secret(Instance.fetch!(VDB.Test), record(VDB.Test, c.db))
+      refute text =~ elem(Instance.secret(Instance.fetch!(VDB.Test), record(VDB.Test, c.db)), 1)
     end
 
     test "when the audit log cannot be written, nothing privileged happens", c do

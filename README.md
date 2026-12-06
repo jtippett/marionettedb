@@ -2,7 +2,25 @@
 
 Private, persistent SQL databases on a shared MariaDB server: one real database and one restricted account per logical key, for example one per AI conversation thread. Agents write native MariaDB SQL; the application never handles credentials, physical names or connections.
 
-**Status:** in development. Phases 2 and 3 of the [specification](virtualdb-v1-spec.md) are implemented: the safe execution core, and lifecycle and administration. Hardening is under way: fault injection, verified TLS, a capacity benchmark and one independent review are done; runbooks, master-key rotation, multi-node testing and packaging are not. Not ready for production.
+**Status:** 0.1.0, for trying out. Phases 2 and 3 of the [specification](virtualdb-v1-spec.md) are implemented: the safe execution core, and lifecycle and administration. Hardening is under way: fault injection, verified TLS, a capacity benchmark, credential rotation and independent review are done; runbooks and testing across several machines are not. Not ready for production.
+
+## Try it
+
+```sh
+cd examples/quickstart
+./server.sh              # a throwaway MariaDB in Docker or Podman, on 127.0.0.1:3308
+elixir quickstart.exs    # a tour: agent calls, what is refused, and the operator's side
+iex quickstart.exs       # the same, then a prompt with the instance still running
+./server.sh stop
+```
+
+## Installation
+
+```elixir
+{:virtualdb, "~> 0.1.0"}
+```
+
+Requires Elixir 1.17 or later and MariaDB 12.3. `ecto_sql` is optional and only needed for the Ecto registry and audit sink.
 
 ```elixir
 children = [
@@ -48,7 +66,7 @@ Every call returns `{:ok, value}` or `{:error, %VirtualDB.Error{category: ..., m
 - **Statement filter.** A lexical filter that blocks what grants cannot (`SET`, `XA`, `DATA DIRECTORY`, user locks, executable comments). It is fuzzed against the real server in the test suite.
 - **Bounded execution.** One short-lived connection per request, prepared statements only, a deadline with server-side cancellation, and results read through a cursor up to a row and byte limit.
 - **Honest outcomes.** A write whose response is lost returns `:outcome_unknown` and is never replayed.
-- **Derived credentials.** Tenant passwords are computed from a master key and never stored.
+- **Derived credentials.** Tenant passwords are computed from a master key and never stored. One database's password, or the master key itself, can be rotated while everything stays in use.
 - **Self-repair.** A tenant that drops its own database or changes its own password is restored on the next request.
 - **Registry.** A behaviour with an Ecto implementation and an in-memory one for tests.
 - **Lifecycle.** Suspend, resume, delete with a retention period, restore, and purge. Suspension locks the account and kills its sessions on the server, so it takes effect on every gateway node at once.
@@ -82,15 +100,18 @@ admin = VirtualDB.Admin.Context.new(MyApp.VDB,
 {:ok, _} = VirtualDB.Admin.delete(admin, id, confirmation: "thread-123")   # the database's key
 {:ok, _} = VirtualDB.Admin.restore(admin, id)                              # within the retention period
 {:ok, findings} = VirtualDB.Admin.reconcile(admin)
+{:ok, _} = VirtualDB.Admin.rotate_credentials(admin, id)                   # a new password for one database
 ```
 
 | Capability | Allows |
 |---|---|
 | `:inventory` | `list`, `get`, `stats` |
 | `:read_content` | `describe`, `query` |
-| `:operate` | `suspend`, `resume`, `export`, `delete`, `restore`, `reconcile` |
+| `:operate` | `suspend`, `resume`, `export`, `delete`, `restore`, `reconcile`, `rotate_credentials`, `rotate_outdated` |
 
 **Deletion** keeps the data for `deletion_retention_ms` (7 days by default). `restore/2` returns the database suspended. After the period a background worker drops the database and account. Deleted data remains in host backups until those expire.
+
+**Credentials.** Tenant passwords are derived from the master key and never stored. `rotate_credentials/2` gives one database a new password and ends its open sessions. To replace the master key, start every node with the new key as `:master_key` and the old one in `:previous_master_keys`, call `VirtualDB.Admin.rotate_outdated/2` until it reports `remaining: false` (about 10 ms per database; it can be stopped and resumed), then remove the old key. Each record names the key that made its password, so a node that lacks that key answers `:unavailable` rather than guessing.
 
 **Background work.** Each instance runs a worker that purges expired deletions and measures sizes every `maintenance_interval_ms` (60 seconds) and reconciles every `reconcile_interval_ms` (10 minutes). Set either to `nil` to turn it off. Every node may run one.
 
@@ -184,7 +205,10 @@ FUZZ_CANDIDATES=100000 mix test test/filter_fuzz_test.exs   # the long fuzz run
 | `lib/virtualdb/registry/` | Registry implementations |
 | `lib/virtualdb/admin.ex` | Administrative API |
 | `lib/virtualdb/lifecycle.ex` | Suspend, resume, delete, restore, purge |
+| `lib/virtualdb/rotation.ex` | Password and master-key rotation |
 | `lib/virtualdb/reconciler.ex` | Registry and host comparison and repair |
 | `lib/virtualdb/maintenance.ex` | Background worker |
 | `lib/virtualdb/audit.ex`, `lib/virtualdb/export.ex` | Audit sinks and export destinations |
+| `examples/quickstart/` | A runnable tour against a throwaway server |
+| `bench/` | The capacity benchmark and its [results](bench/RESULTS.md) |
 | `spike/` | The engine spike: harness, raw results and [summary](spike/RESULTS.md) |

@@ -192,7 +192,7 @@ defmodule VirtualDB.IsolationTest do
              VirtualDB.Adapter.MariaDB.Conn.connect(
                plain,
                rec.physical_name,
-               VirtualDB.Instance.secret(instance, rec),
+               elem(VirtualDB.Instance.secret(instance, rec), 1),
                rec.physical_name
              )
   end

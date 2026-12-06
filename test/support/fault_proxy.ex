@@ -125,8 +125,11 @@ defmodule VirtualDB.TestSupport.FaultProxy do
             records
 
           _ ->
-            :ok = :gen_tcp.send(server, record)
-            forward(client, server, back, rule, phase, rest, records)
+            # The server may already have hung up, as it does after refusing a login.
+            case :gen_tcp.send(server, record) do
+              :ok -> forward(client, server, back, rule, phase, rest, records)
+              {:error, _} -> records
+            end
         end
 
       :more ->

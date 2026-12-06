@@ -27,6 +27,7 @@ if Code.ensure_loaded?(Ecto.Schema) do
         field(:host_id, :string)
         field(:physical_name, :string)
         field(:credential_version, :integer)
+        field(:key_id, :string)
         field(:state, :string)
         field(:generation, :integer)
         field(:created_at, :utc_datetime_usec)
@@ -58,6 +59,7 @@ if Code.ensure_loaded?(Ecto.Schema) do
           add(:host_id, :string, null: false)
           add(:physical_name, :string, size: 64, null: false)
           add(:credential_version, :integer, null: false)
+          add(:key_id, :string, size: 16, null: false)
           add(:state, :string, size: 32, null: false)
           add(:generation, :bigint, null: false)
           add(:created_at, :utc_datetime_usec, null: false)
@@ -82,7 +84,7 @@ if Code.ensure_loaded?(Ecto.Schema) do
       def down, do: drop(table(:virtualdb_databases))
     end
 
-    @fields ~w(id tenant_id external_key host_id physical_name credential_version generation created_at last_access_at purge_after last_error table_count size_bytes allocated_bytes stats_at)a
+    @fields ~w(id tenant_id external_key host_id physical_name credential_version key_id generation created_at last_access_at purge_after last_error table_count size_bytes allocated_bytes stats_at)a
 
     @impl true
     def fetch(repo, tenant_id, key) do
@@ -159,6 +161,9 @@ if Code.ensure_loaded?(Ecto.Schema) do
 
           {:physical_name, v}, q when not is_nil(v) ->
             where(q, [r], r.physical_name == ^v)
+
+          {:key_id_not, v}, q when not is_nil(v) ->
+            where(q, [r], r.key_id != ^v)
 
           {:purge_due, %DateTime{} = at}, q ->
             where(q, [r], not is_nil(r.purge_after) and r.purge_after <= ^at)

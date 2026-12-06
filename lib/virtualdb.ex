@@ -53,6 +53,9 @@ defmodule VirtualDB do
     * `:registry` (required) - `{module, handle}` implementing `VirtualDB.Registry`.
     * `:host` (required) - a `VirtualDB.Host` or its options.
     * `:master_key` (required) - at least 32 bytes, from the application's secret store.
+    * `:previous_master_keys` - keys being retired, kept only until
+      `VirtualDB.Admin.rotate_outdated/2` has moved every database off them.
+      See `VirtualDB.Credentials`.
     * `:policy` - `VirtualDB.Policy` options.
     * `:check_host` - verify the storage host's configuration at start (default true).
   """
