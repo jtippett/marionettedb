@@ -295,7 +295,14 @@ defmodule VirtualDB.FaultTest do
         _ = delete.(target)
         FaultProxy.disarm(c.proxy)
 
-        # The record is never lost, and never says "deleted" while objects remain.
+        # The record never says "deleted" while objects remain. Checked before
+        # anything is given the chance to clean up.
+        if record(VDB.Test, db).state == :deleted do
+          assert {:ok, %{database: false, account: false}} = instance.adapter.exists(instance.host, name),
+                 "marked deleted with objects left after #{inspect({connection, k, how})}"
+        end
+
+        # And the record is never lost: the usual workers finish the job.
         _ = Lifecycle.purge_due(instance)
         {:ok, _} = Reconciler.run(instance, stall_ms: 0)
         _ = Lifecycle.purge_due(instance)
@@ -305,7 +312,7 @@ defmodule VirtualDB.FaultTest do
       end
     end
 
-    test "a caller killed mid-statement leaves nothing running beyond the account's time limit", c do
+    test "a caller killed mid-statement has its statement stopped at once", c do
       slow = "SELECT COUNT(*) FROM seq_1_to_100000 a JOIN seq_1_to_100000 b ON a.seq <> b.seq"
       caller = spawn(fn -> VirtualDB.query(c.db, c.ctx, slow) end)
 
@@ -316,9 +323,11 @@ defmodule VirtualDB.FaultTest do
       wait_until(fn -> running.() == [[1]] end)
       Process.exit(caller, :kill)
 
-      # Nobody is left to enforce the gateway's deadline. The account's own
-      # statement limit (the longest gateway timeout plus 5 s) still applies.
+      # Nobody is left to enforce the gateway's deadline, and the account's own
+      # statement limit is 5 s away. Stopping well inside that shows the watcher did it.
+      killed = System.monotonic_time(:millisecond)
       wait_until(fn -> running.() == [[0]] end, 100)
+      assert System.monotonic_time(:millisecond) - killed < 2_000
       assert {:ok, _} = VirtualDB.query(c.db, c.ctx, "SELECT 1")
     end
   end
@@ -354,6 +363,7 @@ defmodule VirtualDB.FaultTest do
   describe "a registry that is down" do
     test "every call answers with an error instead of raising, and cached databases keep working" do
       {:ok, memory} = VirtualDB.Registry.Memory.start_link()
+      {:ok, _} = VirtualDB.Audit.Memory.start_link(name: VDB.FlakyAudit)
       flag = :atomics.new(1, [])
 
       {:ok, _} =
@@ -362,6 +372,7 @@ defmodule VirtualDB.FaultTest do
           registry: {VirtualDB.TestSupport.FlakyRegistry, {memory, flag}},
           host: host_opts(),
           master_key: master_key(),
+          audit: {VirtualDB.Audit.Memory, VDB.FlakyAudit},
           registry_ttl_ms: 400,
           maintenance_interval_ms: nil,
           check_host: false
@@ -384,6 +395,13 @@ defmodule VirtualDB.FaultTest do
       assert {:error, %Error{category: :unavailable}} = VirtualDB.describe(db, ctx)
       assert {:error, %Error{category: :unavailable}} = Admin.list(admin)
       assert {:error, %Error{category: :unavailable}} = Admin.suspend(admin, db.id)
+
+      # The audit log says how the attempt ended, not only that it began.
+      assert [:attempt, :unavailable] =
+               for(
+                 %{action: :suspend, outcome: outcome} <- VirtualDB.Audit.Memory.entries(VDB.FlakyAudit),
+                 do: outcome
+               )
 
       :atomics.put(flag, 1, 0)
       assert {:ok, %{rows: [[1]]}} = VirtualDB.query(db, ctx, "SELECT COUNT(*) FROM t")

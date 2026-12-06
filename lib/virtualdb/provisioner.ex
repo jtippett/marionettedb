@@ -87,7 +87,10 @@ defmodule VirtualDB.Provisioner do
       {:ok, Cache.put(instance, ready)}
     else
       {:error, :stale} ->
-        # Another worker took this record over. Use whatever it produced.
+        # Another worker took this record over, and it may since have been
+        # suspended or deleted. This worker's late statements may have unlocked
+        # or recreated the account, so put the host back to what the record says.
+        _ = VirtualDB.Lifecycle.enforce(instance, record.id)
         await(instance, record.tenant_id, record.external_key, System.monotonic_time(:millisecond) + @wait_ms)
 
       {:error, reason} ->

@@ -43,7 +43,7 @@ defmodule VirtualDB.Lifecycle do
 
   @doc """
   Makes the account on the host match the record as it is now: unlocked if
-  ready, locked if suspended or awaiting deletion, gone if purged. The record is
+  ready, locked if suspended or awaiting deletion, gone if purging or purged. The record is
   read again afterwards, and the step repeated if someone changed it meanwhile,
   so two operations racing each other cannot leave the host on the loser's side.
   """
@@ -56,8 +56,10 @@ defmodule VirtualDB.Lifecycle do
         case record.state do
           :ready -> adapter.unlock(host, record.physical_name)
           state when state in [:suspended, :pending_deletion] -> adapter.lock(host, record.physical_name)
-          :deleted -> adapter.drop(host, record.physical_name)
-          # Creation and purging have their own workers.
+          # A purge under way has already dropped, or is about to. Dropping again
+          # undoes a repair that recreated the objects in between.
+          state when state in [:purging, :deleted] -> adapter.drop(host, record.physical_name)
+          # Creation has its own worker.
           _ -> :ok
         end
 
@@ -98,10 +100,16 @@ defmodule VirtualDB.Lifecycle do
 
   @spec restore(Instance.t(), String.t()) :: {:ok, Record.t()} | {:error, Error.t()}
   def restore(%Instance{} = instance, id) do
-    cas(instance, id, fn
-      %Record{state: :pending_deletion} -> {:update, %{state: :suspended, purge_after: nil}}
-      record -> wrong_state(record)
-    end)
+    with {:ok, record} <-
+           cas(instance, id, fn
+             %Record{state: :pending_deletion} -> {:update, %{state: :suspended, purge_after: nil}}
+             record -> wrong_state(record)
+           end) do
+      # The account should already be locked. If the delete never reached the
+      # host it is not; the reconciler locks it should this attempt fail too.
+      _ = enforce(instance, id)
+      {:ok, record}
+    end
   end
 
   @doc "Drops the database and account of a record that is pending deletion or already purging."

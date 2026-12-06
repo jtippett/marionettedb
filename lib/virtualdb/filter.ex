@@ -246,6 +246,12 @@ defmodule VirtualDB.Filter do
     end
   end
 
+  # A backticked name straight after TABLE, INTO or REFERENCES is a table, and
+  # the parenthesis after it opens a column list, not a call.
+  defp no_denied_calls([{:word, word}, {:ident, _}, {:punct, ?(} = paren | rest])
+       when word in ~w(TABLE INTO REFERENCES),
+       do: no_denied_calls([paren | rest])
+
   defp no_denied_calls([{kind, name}, {:punct, ?(} = paren | rest]) when kind in [:word, :ident] do
     case Enum.find(@denied_functions, &same_name?(name, &1)) do
       nil ->
@@ -281,12 +287,16 @@ defmodule VirtualDB.Filter do
   defp no_server_metadata([{:punct, ?@}, {:punct, ?@} | _]),
     do: {:error, "system variables (@@name) are not available"}
 
-  defp no_server_metadata([{_, schema}, {:punct, ?.}, {_, table} | rest])
+  # Names are compared the way the server compares them, so that
+  # "information_ſchema.global_ſtatus" is caught too.
+  defp no_server_metadata([{_, schema}, {:punct, ?.}, {_, table} = second | rest])
        when is_binary(schema) and is_binary(table) do
-    if String.upcase(schema, :ascii) == "INFORMATION_SCHEMA" and
-         String.upcase(table, :ascii) in @server_tables,
-       do: {:error, "information_schema.#{String.downcase(table, :ascii)} is not available"},
-       else: no_server_metadata(rest)
+    blocked =
+      if same_name?(schema, "INFORMATION_SCHEMA"), do: Enum.find(@server_tables, &same_name?(table, &1))
+
+    if blocked,
+      do: {:error, "information_schema.#{String.downcase(blocked, :ascii)} is not available"},
+      else: no_server_metadata([second | rest])
   end
 
   defp no_server_metadata([_ | rest]), do: no_server_metadata(rest)
@@ -298,7 +308,9 @@ defmodule VirtualDB.Filter do
         :ok
 
       {:word, w} ->
-        {:error, "#{w} is not available: tables cannot be partitioned, system-versioned or sequences"}
+        {:error,
+         "#{w} is not available: tables cannot be partitioned, system-versioned or sequences; " <>
+           "if it is a column or table name, quote it with backticks"}
     end
   end
 

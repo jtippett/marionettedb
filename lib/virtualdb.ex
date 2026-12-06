@@ -230,6 +230,14 @@ defmodule VirtualDB do
           # Our cached record may be stale, or the tenant damaged its own account. Re-read and decide.
           execute(instance, db, context, mode, statements, kind, limits, repaired?, true)
 
+        {:login_refused, 4151} when not repaired? ->
+          # The account is locked though the record says ready: a resume that never
+          # reached the host. A tenant cannot lock itself, so nothing needs rebuilding.
+          case VirtualDB.Lifecycle.enforce(instance, record.id) do
+            :ok -> execute(instance, db, context, mode, statements, kind, limits, true, true)
+            {:error, _} -> {:error, Error.new(:unavailable, "the storage host refused the connection", 4151)}
+          end
+
         {:login_refused, _code} when not repaired? ->
           # The registry says ready but the host refuses the login: repair and try once more.
           with :ok <- Provisioner.repair(instance, record) do

@@ -227,6 +227,22 @@ defmodule VirtualDB.ExportTest do
     assert {:ok, %{state: :suspended}} = Admin.get(admin, db.id)
     assert {:ok, %{state: :ready}} = Admin.resume(admin, db.id)
 
+    # A column added in place after the table's definition was written does not
+    # disturb the snapshot read. The export must notice it all the same, or the
+    # dump's rows would not fit its CREATE TABLE.
+    for change <- ["ALTER TABLE t ADD COLUMN extra INT DEFAULT 9", "ALTER TABLE t DROP COLUMN extra"] do
+      export = Task.async(fn -> Admin.export(admin, db.id, :probe) end)
+      assert_receive {:writing, writer, _header}, 5_000
+      send(writer, :go)
+      assert_receive {:writing, writer, definition}, 5_000
+      assert definition =~ "CREATE TABLE"
+      assert {:ok, _} = VirtualDB.query(db, ctx, change)
+      send(writer, :go)
+      drain.()
+      assert {:error, %Error{category: :conflict}} = Task.await(export, 10_000), change
+      assert_receive :aborted
+    end
+
     # A table emptied, rebuilt or dropped under the export fails it cleanly:
     # the dump is never a mix of the snapshot and something newer.
     for change <- ["TRUNCATE TABLE t", "ALTER TABLE t FORCE", "DROP TABLE t"] do

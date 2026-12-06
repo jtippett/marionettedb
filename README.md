@@ -123,7 +123,7 @@ admin = VirtualDB.Admin.Context.new(MyApp.VDB,
 mariadb -h db-a.internal -u root -p --max-allowed-packet=64M new_database < export.sql
 ```
 
-Binary values are written as hex, twice their size. The export result includes `max_statement_bytes`, the largest statement in the dump: `max_allowed_packet` must be at least that on both the client and the target server. The export never suspends the database; if the tenant empties, rebuilds or drops a table while it runs, it fails with `:conflict` and can be run again. An export reads each table through a server cursor, so a table larger than the server-wide temporary-space limit cannot be exported.
+Binary values are written as hex, twice their size. The export result includes `max_statement_bytes`, the largest statement in the dump: `max_allowed_packet` must be at least that on both the client and the target server. The export never suspends the database; if the tenant empties, rebuilds, drops or alters a table while it runs, it fails with `:conflict` and can be run again. An export reads each table through a server cursor, so a table larger than the server-wide temporary-space limit cannot be exported.
 
 ## Storage host requirements
 

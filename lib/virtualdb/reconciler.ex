@@ -141,15 +141,9 @@ defmodule VirtualDB.Reconciler do
         Enum.map(problems, &finding(&1, record, outcome))
 
       account != nil and account.locked != should_lock ->
-        fix = if should_lock, do: :lock, else: :unlock
-
-        [
-          finding(
-            :lock_mismatch,
-            record,
-            act(instance, record, &apply(instance.adapter, fix, [instance.host, &1.physical_name]))
-          )
-        ]
+        # enforce/2 reads the record again after acting, so a suspension that
+        # lands meanwhile is not undone.
+        [finding(:lock_mismatch, record, act(instance, record, &Lifecycle.enforce(instance, &1.id)))]
 
       true ->
         []

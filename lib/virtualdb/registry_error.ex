@@ -13,6 +13,6 @@ defmodule VirtualDB.RegistryError do
       {:error,
        VirtualDB.Error.new(
          :unavailable,
-         "the registry could not be reached; nothing was changed by this call unless a storage error says otherwise"
+         "the registry could not be reached; if this call was changing something, check its state before trying again"
        )}
 end

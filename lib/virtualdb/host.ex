@@ -36,6 +36,7 @@ defmodule VirtualDB.Host do
   @spec new(keyword()) :: t()
   def new(opts) do
     host = struct!(__MODULE__, opts)
+    host = if host.ssl == true, do: %{host | ssl: []}, else: host
     host.account_host =~ ~r/\A[A-Za-z0-9_.:%-]+\z/ or raise ArgumentError, "invalid :account_host"
     host.id =~ ~r/\A[A-Za-z0-9_.-]+\z/ or raise ArgumentError, "invalid host :id"
 

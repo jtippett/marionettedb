@@ -125,7 +125,10 @@ defmodule VirtualDB.Executor do
          )}
 
       # The tenant changed or dropped a table after the export took its snapshot.
-      {:error, %{error: {:engine, code, _}}} when code in [1146, 1412] ->
+      {:error, %{error: {:engine, code, _}}} when code in [1054, 1146, 1412] ->
+        {:error, Error.new(:conflict, "the schema changed while the export ran; run it again")}
+
+      {:error, %{error: {:schema_changed, _table}}} ->
         {:error, Error.new(:conflict, "the schema changed while the export ran; run it again")}
 
       {:error, %{error: {:unrenderable, table, _}}} ->

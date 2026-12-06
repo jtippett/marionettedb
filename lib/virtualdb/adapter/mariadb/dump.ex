@@ -43,14 +43,14 @@ defmodule VirtualDB.Adapter.MariaDB.Dump do
   def run(conn, name, write) do
     # Session settings of a trusted account: render timestamps in UTC, and let
     # the cursor spill as far as the server-wide temporary-space limit allows.
-    _ = Conn.command(conn, "SET SESSION time_zone = '+00:00'")
-    _ = Conn.command(conn, "SET SESSION max_tmp_session_space_usage = 0")
 
     tables_sql =
       "SELECT table_name, table_type FROM information_schema.tables " <>
         "WHERE table_schema = '#{name}' ORDER BY table_name"
 
-    with {:ok, _} <- step(Conn.command(conn, "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"), 0),
+    with {:ok, _} <- step(Conn.command(conn, "SET SESSION time_zone = '+00:00'"), 0),
+         {:ok, _} <- step(Conn.command(conn, "SET SESSION max_tmp_session_space_usage = 0"), 0),
+         {:ok, _} <- step(Conn.command(conn, "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"), 0),
          {:ok, _} <- step(Conn.command(conn, "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"), 0),
          {:ok, %{rows: listed}} <- step(Conn.command(conn, tables_sql), 0),
          {:ok, tables} <- plain_tables(listed),
@@ -71,12 +71,37 @@ defmodule VirtualDB.Adapter.MariaDB.Dump do
   defp tables(_conn, _name, [], _write, totals), do: {:ok, totals}
 
   defp tables(conn, name, [table | rest], write, {rows, largest}) do
-    with {:ok, %{rows: [[_, create | _]]}} <- step(Conn.command(conn, "SHOW CREATE TABLE #{ident(table)}"), 0),
+    with {:ok, create} <- definition(conn, table),
          :ok <- put(write, [create, ";\n\n"]),
          {:ok, columns} <- columns(conn, name, table),
          {:ok, {count, bytes}} <- data(conn, table, columns, write),
+         :ok <- unchanged(conn, table, create),
          :ok <- put(write, "\n") do
       tables(conn, name, rest, write, {rows + count, max(largest, bytes)})
+    end
+  end
+
+  defp definition(conn, table) do
+    with {:ok, %{rows: [[_, create | _]]}} <- step(Conn.command(conn, "SHOW CREATE TABLE #{ident(table)}"), 0),
+         do: {:ok, create}
+  end
+
+  # The snapshot covers rows, not definitions: a column added or dropped in
+  # place after the definition was written would leave a dump whose rows do not
+  # fit its CREATE TABLE. The definition is read again after the rows, and any
+  # difference fails the export. The counter of an AUTO_INCREMENT column moves
+  # with ordinary inserts and is ignored.
+  defp unchanged(conn, table, create) do
+    counter = ~r/ AUTO_INCREMENT=\d+/
+
+    case definition(conn, table) do
+      {:ok, now} ->
+        if Regex.replace(counter, now, "") == Regex.replace(counter, create, ""),
+          do: :ok,
+          else: {:error, %{error: {:schema_changed, table}, phase: {:statement, 0}}}
+
+      {:error, _} = error ->
+        error
     end
   end
 

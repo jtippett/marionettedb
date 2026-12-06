@@ -44,7 +44,13 @@ defmodule VirtualDB.Audit do
 
     case write(instance, Map.put(base, :outcome, :attempt)) do
       :ok ->
-        result = fun.()
+        # A registry outage part-way still gets its result entry.
+        result =
+          try do
+            fun.()
+          rescue
+            VirtualDB.RegistryError -> VirtualDB.RegistryError.unavailable()
+          end
 
         outcome =
           case result do

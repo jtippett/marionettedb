@@ -173,7 +173,7 @@ defmodule VirtualDB.Adapter.MariaDB.Conn do
               {:error, {:network, reason}}
           end
         after
-          Client.com_stmt_close(client, id)
+          close_statement(client, id)
         end
 
       {:ok, err_packet(code: code, message: message)} ->
@@ -187,18 +187,21 @@ defmodule VirtualDB.Adapter.MariaDB.Conn do
   defp stream_fetch(client, id, defs, acc, fun) do
     # Rows are handed to `fun` while the batch is still arriving, so the batch
     # size does not decide how much is held.
-    step = fn payload, {rows, bytes, acc} ->
-      rows = [Values.decode_binary_row(payload, defs) | rows]
-      bytes = bytes + byte_size(payload)
+    step = fn
+      # Once `fun` has halted, the rest of the batch is read and dropped undecoded.
+      _payload, {_, _, {:halted, _}} = halted ->
+        halted
 
-      cond do
-        match?({:halted, _}, acc) -> {[], 0, acc}
-        bytes < @stream_chunk_bytes -> {rows, bytes, acc}
-        true -> {[], 0, hand_on(rows, acc, fun)}
-      end
+      payload, {rows, bytes, acc} ->
+        rows = [Values.decode_binary_row(payload, defs) | rows]
+        bytes = bytes + byte_size(payload)
+
+        if bytes < @stream_chunk_bytes,
+          do: {rows, bytes, acc},
+          else: {[], 0, hand_on(rows, acc, fun)}
     end
 
-    case fetch_batch(client, id, @max_batch, {[], 0, acc}, step) do
+    case fetch_batch(client, id, @max_batch, :infinity, {[], 0, acc}, step) do
       {:ok, {rows, _bytes, acc}, last?} ->
         case hand_on(rows, acc, fun) do
           {:halted, reason} -> {:error, {:halted, reason}}
@@ -232,26 +235,76 @@ defmodule VirtualDB.Adapter.MariaDB.Conn do
 
   # Reads one COM_STMT_FETCH response a packet at a time, passing each row's
   # payload to `step`. MyXQL's own fetch decodes the whole batch before
-  # returning it, which lets a few huge rows take memory without limit.
-  defp fetch_batch(client, id, want, state, step) do
-    decode = fn
-      <<0xFF, _::binary>> = payload, _next, _state ->
-        {:halt, {:engine, MyXQL.Protocol.decode_generic_response(payload)}}
-
-      <<0xFE, _warnings::16-little, flags::16-little>>, _next, {received, state} ->
-        {:halt, {:done, state, received, flags}}
-
-      payload, _next, {received, state} ->
-        {:cont, {received + 1, step.(payload, state)}}
-    end
-
-    with :ok <- Client.send_com(client, {:com_stmt_fetch, id, want}),
-         {:ok, {:done, state, received, flags}} <- Client.recv_packets(client, decode, {0, state}, :single) do
-      # The last element says whether the cursor is exhausted.
-      {:ok, state, received == 0 or Flags.has_status_flag?(flags, :server_status_last_row_sent)}
+  # returning it, and its packet reader joins a row of any size into one
+  # binary first. A row is not limited by max_allowed_packet (only each value
+  # is), so one row of many large values can be hundreds of megabytes. Here a
+  # row larger than `max_row` bytes is never assembled: its bytes are read and
+  # dropped as they arrive, and `step` receives `{:oversize, bytes}` instead.
+  defp fetch_batch(client, id, want, max_row, state, step) do
+    with :ok <- Client.send_com(client, {:com_stmt_fetch, id, want}) do
+      fetch_rows(client, <<>>, max_row, 0, state, step)
     else
-      {:ok, {:engine, err_packet(code: code, message: message)}} -> {:error, {:engine, code, message}}
       {:error, reason} -> {:error, {:network, reason}}
+    end
+  end
+
+  defp fetch_rows(client, buffer, max_row, received, state, step) do
+    case next_packet(client, buffer, max_row, [], 0, false) do
+      {:ok, <<0xFF, _::binary>> = payload, _rest} ->
+        err_packet(code: code, message: message) = MyXQL.Protocol.decode_generic_response(payload)
+        {:error, {:engine, code, message}}
+
+      {:ok, <<0xFE, _warnings::16-little, flags::16-little>>, _rest} ->
+        # The last element says whether the cursor is exhausted.
+        {:ok, state, received == 0 or Flags.has_status_flag?(flags, :server_status_last_row_sent)}
+
+      {:ok, row, rest} ->
+        fetch_rows(client, rest, max_row, received + 1, step.(row, state), step)
+
+      {:error, reason} ->
+        {:error, {:network, reason}}
+    end
+  end
+
+  @full_packet 0xFFFFFF
+
+  # One logical packet from the wire: `{:ok, payload | {:oversize, bytes}, rest}`.
+  # A payload of 16 MiB or more arrives as several packets, the last one shorter.
+  defp next_packet(client, <<size::24-little, _seq, data::binary>>, max, parts, total, skip?) do
+    total = total + size
+    skip? = skip? or (max != :infinity and total > max)
+
+    with {:ok, payload, rest} <- take(client, data, size, skip?) do
+      cond do
+        size == @full_packet -> next_packet(client, rest, max, [parts, payload], total, skip?)
+        skip? -> {:ok, {:oversize, total}, rest}
+        parts == [] -> {:ok, payload, rest}
+        true -> {:ok, IO.iodata_to_binary([parts, payload]), rest}
+      end
+    end
+  end
+
+  defp next_packet(client, buffer, max, parts, total, skip?) do
+    with {:ok, data} <- Client.recv_data(client, :infinity) do
+      next_packet(client, <<buffer::binary, data::binary>>, max, parts, total, skip?)
+    end
+  end
+
+  defp take(_client, data, size, skip?) when byte_size(data) >= size do
+    {payload, rest} = :erlang.split_binary(data, size)
+    {:ok, if(skip?, do: <<>>, else: payload), rest}
+  end
+
+  # Being dropped: keep nothing of what arrives.
+  defp take(client, data, size, true) do
+    with {:ok, more} <- Client.recv_data(client, :infinity) do
+      take(client, more, size - byte_size(data), true)
+    end
+  end
+
+  defp take(client, data, size, false) do
+    with {:ok, more} <- Client.recv_data(client, :infinity) do
+      take(client, <<data::binary, more::binary>>, size, false)
     end
   end
 
@@ -284,6 +337,9 @@ defmodule VirtualDB.Adapter.MariaDB.Conn do
       _payload, {_, _, _, true} = over ->
         over
 
+      {:oversize, size}, {rows, count, bytes, false} ->
+        {rows, count, bytes + size, true}
+
       payload, {rows, count, bytes, false} ->
         bytes = bytes + byte_size(payload)
 
@@ -292,7 +348,7 @@ defmodule VirtualDB.Adapter.MariaDB.Conn do
           else: {[Values.decode_binary_row(payload, defs) | rows], count + 1, bytes, false}
     end
 
-    case fetch_batch(client, id, want, state, step) do
+    case fetch_batch(client, id, want, limits.max_result_bytes, state, step) do
       {:ok, {rows, count, bytes, over?} = state, last?} ->
         cond do
           over? ->

@@ -149,6 +149,40 @@ defmodule VirtualDB.ExecutionTest do
       assert peak - before < 24_000_000, "binary memory grew by #{div(peak - before, 1_048_576)} MiB"
     end
 
+    test "one row of many large values is dropped as it arrives, not assembled", %{ctx: ctx, db: db} do
+      # Each value is under max_allowed_packet; the row is 36 MB and the limit 200 kB.
+      columns = Enum.map_join(1..12, ", ", &"REPEAT('r', 3000000) AS c#{&1}")
+      parent = self()
+
+      watcher =
+        spawn_link(fn ->
+          Stream.repeatedly(fn ->
+            Process.sleep(1)
+            :erlang.memory(:binary)
+          end)
+          |> Enum.reduce_while(0, fn bytes, peak ->
+            receive do
+              :stop -> {:halt, send(parent, {:peak, max(peak, bytes)})}
+            after
+              0 -> {:cont, max(peak, bytes)}
+            end
+          end)
+        end)
+
+      :erlang.garbage_collect()
+      before = :erlang.memory(:binary)
+
+      assert {:ok, %Result{num_rows: 0, rows: [], truncated: true}} =
+               VirtualDB.query(db, ctx, "SELECT #{columns}")
+
+      send(watcher, :stop)
+      assert_receive {:peak, peak}
+      assert peak - before < 16_000_000, "binary memory grew by #{div(peak - before, 1_048_576)} MiB"
+
+      # The connection was left in step: the next request is unaffected.
+      assert {:ok, %Result{rows: [[1]]}} = VirtualDB.query(db, ctx, "SELECT 1")
+    end
+
     test "a parameter the driver cannot send is refused before anything runs", %{ctx: ctx, db: db} do
       {:ok, _} = VirtualDB.query(db, ctx, "CREATE TABLE nums (n DECIMAL(40,0))")
 
