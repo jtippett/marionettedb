@@ -1,0 +1,63 @@
+name: Release
+
+# Push a tag (v0.1.0, v0.2.0, ...) to: run the tests, create a GitHub release,
+# and publish to Hex. The `publish` job is gated by the `hex` environment, so it
+# pauses for a required-reviewer approval before anything ships. See
+# UPDATE_PROCEDURE.md.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  release:
+    name: Publish release
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the tag matches mix.exs
+        run: grep -q "@version \"${GITHUB_REF_NAME#v}\"" mix.exs
+
+      - name: Create release
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+
+  # Gated by the `hex` environment: GitHub pauses here for a required reviewer
+  # to approve, so you still eyeball the release before anything ships.
+  publish:
+    name: Publish to Hex
+    needs: release
+    runs-on: ubuntu-latest
+    environment: hex
+    env:
+      HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "27.2"
+          elixir-version: "1.18.0"
+
+      - name: Fetch dependencies
+        run: mix deps.get
+
+      - name: Publish package to Hex
+        run: mix hex.publish package --yes
+
+      - name: Publish docs to HexDocs
+        continue-on-error: true
+        run: mix hex.publish docs --yes

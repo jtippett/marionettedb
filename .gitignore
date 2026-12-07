@@ -15,5 +15,12 @@ erl_crash.dump
 # Generated test certificates
 /test/support/tls/
 
-# Hex package builds
-/*.tar
+# Ignore package tarball (built via "mix hex.build").
+marionettedb-*.tar
+
+/cover/
+/tmp/
+*.ez
+.DS_Store
+.private-journal/
+.claude/

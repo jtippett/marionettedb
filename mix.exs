@@ -39,9 +39,9 @@ defmodule MarionetteDB.MixProject do
 
   defp package do
     [
-      files: ~w(lib mix.exs README.md CHANGELOG.md LICENSE* examples/quickstart),
+      files: ~w(lib examples/quickstart .formatter.exs mix.exs README.md CHANGELOG.md LICENSE),
       licenses: ["MIT"],
-      links: %{"GitHub" => @source_url, "Changelog" => "#{@source_url}/blob/main/CHANGELOG.md"}
+      links: %{"GitHub" => @source_url}
     ]
   end
 
@@ -49,7 +49,8 @@ defmodule MarionetteDB.MixProject do
     [
       main: "readme",
       source_ref: "v#{@version}",
-      extras: ["README.md", "CHANGELOG.md", "LICENSE"],
+      extras: ["README.md", "CHANGELOG.md"],
+      source_url: @source_url,
       groups_for_modules: [
         "Agent API": [
           MarionetteDB,
