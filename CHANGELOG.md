@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A statement with a large result could put tens of megabytes in memory on Linux before the result limit applied, because the TLS layer read ahead of the gateway. Each read from the socket is now capped at 64 KiB.
+
 ## 0.1.0 - 2026-12-07
 
 First release. For trying out, not for production.

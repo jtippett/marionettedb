@@ -40,7 +40,13 @@ defmodule MarionetteDB.Adapter.MariaDB.Conn do
         # Commands are small and often sent back to back (closing one statement, then
         # preparing the next). Without this each such pair waits about 40 ms for the
         # server's delayed acknowledgement.
-        socket_options: [nodelay: true]
+        #
+        # The buffer size is how much one read from the socket may return. The TLS
+        # process reads ahead of the caller, up to 100 such reads, and holds the result
+        # in memory. MyXQL would otherwise raise this to the kernel's buffer size (several
+        # megabytes on Linux), letting a statement with a large result put hundreds of
+        # megabytes in memory before the result limit is applied.
+        socket_options: [nodelay: true, buffer: 65_536]
       ] ++
         case MarionetteDB.Host.ssl_options(host) do
           false -> []

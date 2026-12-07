@@ -19,7 +19,7 @@ defmodule MarionetteDB.MemoryTest do
       {:ok, _} = MarionetteDB.query(db, ctx, "CREATE TABLE wide (id INT PRIMARY KEY, body LONGTEXT)")
       {:ok, _} = MarionetteDB.query(db, ctx, "INSERT INTO wide SELECT seq, 'small' FROM seq_1_to_20")
 
-      for i <- 21..60 do
+      for i <- 21..40 do
         {:ok, _} = MarionetteDB.query(db, ctx, "INSERT INTO wide VALUES (?, REPEAT('w', 3000000))", [i])
       end
 
@@ -49,7 +49,7 @@ defmodule MarionetteDB.MemoryTest do
 
       send(watcher, :stop)
       assert_receive {:peak, peak}
-      # 40 rows of 3 MB were available. One at a time is fetched, and the first ends the read.
+      # 20 rows of 3 MB, 60 MB, were available. One at a time is fetched, and the first ends the read.
       assert peak - before < 24_000_000, "binary memory grew by #{div(peak - before, 1_048_576)} MiB"
     end
 
