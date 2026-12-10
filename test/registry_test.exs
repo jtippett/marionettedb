@@ -94,6 +94,113 @@ defmodule MarionetteDB.RegistryTest do
       assert {:ok, again} = mod.insert(reg, new(tenant, "a"))
       assert again.id != rec.id
       assert {:ok, %{state: :deleted}} = mod.fetch_by_id(reg, rec.id)
+
+      # A physical name is never used twice, not even after deletion.
+      assert {:error, :name_taken} = mod.insert(reg, %{new(tenant, "c") | physical_name: rec.physical_name})
+
+      # A database's own limits are stored and can be changed or cleared.
+      limited = %{
+        new(tenant, "d")
+        | max_database_bytes: 5_000_000_000,
+          max_tables: 3,
+          max_write_connections: 2
+      }
+
+      assert {:ok, _} = mod.insert(reg, limited)
+
+      assert {:ok, %{max_database_bytes: 5_000_000_000, max_tables: 3, max_write_connections: 2}} =
+               mod.fetch_by_id(reg, limited.id)
+
+      assert {:ok, %{max_tables: nil, max_write_connections: 4}} =
+               mod.update(reg, limited.id, 1, %{max_tables: nil, max_write_connections: 4})
+    end
+  end
+
+  defmodule Registry01 do
+    @moduledoc false
+    # The registry table exactly as 0.1 created it.
+    use Ecto.Migration
+
+    def up do
+      exact = [collation: "utf8mb4_bin"]
+
+      create table(:marionettedb_databases, primary_key: false) do
+        add(:id, :string, size: 32, primary_key: true)
+        add(:tenant_id, :string, [null: false] ++ exact)
+        add(:external_key, :string, [null: false] ++ exact)
+        add(:live_key, :string, exact)
+        add(:host_id, :string, null: false)
+        add(:physical_name, :string, size: 64, null: false)
+        add(:credential_version, :integer, null: false)
+        add(:key_id, :string, size: 16, null: false)
+        add(:state, :string, size: 32, null: false)
+        add(:generation, :bigint, null: false)
+        add(:created_at, :utc_datetime_usec, null: false)
+        add(:last_access_at, :utc_datetime_usec)
+        add(:purge_after, :utc_datetime_usec)
+        add(:last_error, :text)
+        add(:table_count, :integer)
+        add(:size_bytes, :bigint)
+        add(:allocated_bytes, :bigint)
+        add(:stats_at, :utc_datetime_usec)
+      end
+
+      create(
+        unique_index(:marionettedb_databases, [:tenant_id, :live_key], name: :marionettedb_databases_live_key)
+      )
+
+      create(unique_index(:marionettedb_databases, [:physical_name]))
+      create(index(:marionettedb_databases, [:state, :purge_after]))
+      create(index(:marionettedb_databases, [:state, :last_access_at]))
+    end
+  end
+
+  defmodule Upgrade02 do
+    @moduledoc false
+    use Ecto.Migration
+    def up, do: MarionetteDB.Registry.Ecto.Migration.upgrade_from_0_1()
+  end
+
+  test "a registry made by 0.1 is upgraded by upgrade_from_0_1/0" do
+    database = "marionettedb_upgrade_test"
+    MarionetteDB.TestSupport.root!("DROP DATABASE IF EXISTS #{database}")
+    MarionetteDB.TestSupport.root!("CREATE DATABASE #{database}")
+    on_exit(fn -> MarionetteDB.TestSupport.root!("DROP DATABASE IF EXISTS #{database}") end)
+
+    {:ok, repo} =
+      MarionetteDB.TestRepo.start_link(
+        name: nil,
+        hostname: "localhost",
+        ssl: [cacertfile: MarionetteDB.TestSupport.tls_file("ca.pem")],
+        port: 3307,
+        username: "root",
+        password: "test-root",
+        database: database,
+        pool_size: 2,
+        log: false
+      )
+
+    previous = MarionetteDB.TestRepo.put_dynamic_repo(repo)
+
+    try do
+      Ecto.Migrator.up(MarionetteDB.TestRepo, 1, Registry01, log: false, dynamic_repo: repo)
+
+      # A row written by 0.1 survives, with no limits of its own.
+      old = new("tenant", "old")
+      assert {:ok, _} = MarionetteDB.Registry.Ecto.insert(MarionetteDB.TestRepo, old)
+      Ecto.Migrator.up(MarionetteDB.TestRepo, 2, Upgrade02, log: false, dynamic_repo: repo)
+
+      assert {:ok, %{max_database_bytes: nil, max_tables: nil, max_write_connections: nil}} =
+               MarionetteDB.Registry.Ecto.fetch_by_id(MarionetteDB.TestRepo, old.id)
+
+      limited = %{new("tenant", "new") | max_database_bytes: 5_000_000_000, max_write_connections: 2}
+      assert {:ok, _} = MarionetteDB.Registry.Ecto.insert(MarionetteDB.TestRepo, limited)
+
+      assert {:ok, %{max_database_bytes: 5_000_000_000, max_write_connections: 2}} =
+               MarionetteDB.Registry.Ecto.fetch_by_id(MarionetteDB.TestRepo, limited.id)
+    after
+      MarionetteDB.TestRepo.put_dynamic_repo(previous)
+      Supervisor.stop(repo)
     end
   end
 end

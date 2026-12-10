@@ -17,6 +17,11 @@ defmodule MarionetteDB do
 
   Every call returns `{:ok, value}` or `{:error, %MarionetteDB.Error{}}`. Nothing
   holds a connection between calls, and agents cannot rely on session state.
+
+  Each database has two accounts on the server: a read-write one and a
+  read-only one that holds only `SELECT`. A call uses the read-write account
+  unless it passes `access: :read`. A write that may have to be repeated takes
+  a `retry_key:`; see `transaction/4`.
   """
 
   alias MarionetteDB.{
@@ -28,8 +33,10 @@ defmodule MarionetteDB do
     Filter,
     Handle,
     Instance,
+    Policy,
     Provisioner,
     Result,
+    RetryKey,
     Schema,
     Stats
   }
@@ -64,10 +71,22 @@ defmodule MarionetteDB do
   @doc """
   Finds the database for `key` within the context's tenant. With `create: true`
   it is created if it does not exist. Opening reserves nothing.
+
+  Options that apply only when the database is created:
+
+    * `:name` - its name on the server, in place of a random one: the host's
+      `:name_prefix`, `-`, then lowercase letters and digits, 64 bytes at most
+      (for example `"vdb-orders"`). A name is never used twice, even after its
+      database is purged. A name in use gives `:conflict`.
+    * `:limits` - the database's own `max_database_bytes`, `max_tables` and
+      `max_write_connections`, in place of the policy's. See `MarionetteDB.Policy`.
+
+  An invalid name or limit raises `ArgumentError`.
   """
   @spec open(Context.t(), String.t(), keyword()) :: {:ok, db()} | {:error, Error.t()}
   def open(%Context{} = context, key, opts \\ []) when is_binary(key) do
     instance = Instance.fetch!(context.instance)
+    creation = creation_options(instance, opts)
 
     with :ok <- check_key(context, key) do
       create? = Keyword.get(opts, :create, false)
@@ -94,10 +113,26 @@ defmodule MarionetteDB do
               {:error, Error.new(:forbidden, "this caller may not create databases")}
 
             true ->
-              instance |> Provisioner.create(context.tenant_id, key) |> opened(context, key)
+              instance |> Provisioner.create(context.tenant_id, key, creation) |> opened(context, key)
           end
       end
     end
+  end
+
+  defp creation_options(instance, opts) do
+    name =
+      case Keyword.fetch(opts, :name) do
+        :error ->
+          nil
+
+        {:ok, name} ->
+          case MarionetteDB.Credentials.chosen_name(name, instance.host.name_prefix) do
+            {:ok, name} -> name
+            {:error, message} -> raise ArgumentError, message
+          end
+      end
+
+    [name: name, limits: Policy.database_limits!(Keyword.get(opts, :limits, []))]
   end
 
   # A cached record that is not ready may be out of date: a database resumed or
@@ -124,7 +159,20 @@ defmodule MarionetteDB do
   @doc """
   Runs one statement.
 
-  Options may only tighten the instance policy: `:timeout` (milliseconds) and `:max_rows`.
+  Options:
+
+    * `:access` - `:write` (default) runs it as the database's read-write
+      account; `:read` as its read-only account, which holds only `SELECT`, so
+      the server refuses anything else with `:forbidden`. The read-only account
+      may hold several connections at once (`max_read_connections`), the
+      read-write one usually one.
+    * `:retry_key` - a string of 1 to 128 bytes that makes a write safe to
+      repeat. See `transaction/4`. For a schema statement (`CREATE`, `ALTER`,
+      `DROP`, `TRUNCATE`, `RENAME`), which the server commits by itself, it is
+      best effort: the key is recorded just after the statement runs, so a
+      connection lost in between leaves it unrecorded and a retry runs the
+      statement again.
+    * `:timeout` (milliseconds) and `:max_rows`, which may only tighten the policy.
   """
   @spec query(db(), Context.t(), String.t(), [term()], keyword()) :: {:ok, Result.t()} | {:error, Error.t()}
   def query(%Handle{} = db, %Context{} = context, sql, params \\ [], opts \\ [])
@@ -132,18 +180,17 @@ defmodule MarionetteDB do
     instance = Instance.fetch!(context.instance)
     policy = instance.policy
 
-    with {:ok, kind} <- filter(sql, policy),
+    with {:ok, access, retry_key} <- request_options(opts),
+         {:ok, kind} <- filter(sql, policy),
          :ok <- check_params(params, policy),
          {:ok, [result]} <-
-           execute(
-             instance,
-             db,
-             context,
-             :single,
-             [{sql, params}],
-             kind,
-             limits(policy, opts, policy.query_timeout_ms)
-           ) do
+           execute(instance, db, context, %{
+             mode: :single,
+             statements: [{sql, params}],
+             kind: kind,
+             limits: limits(policy, opts, policy.query_timeout_ms, access),
+             retry_key: retry_key
+           }) do
       {:ok, result}
     end
   end
@@ -151,6 +198,36 @@ defmodule MarionetteDB do
   @doc """
   Runs a list of `{sql, params}` statements in one transaction. Any failure rolls
   everything back. DDL is not allowed, because MariaDB commits around it.
+
+  Options are those of `query/5`.
+
+  ## Retry keys
+
+  A write whose answer is lost returns `:outcome_unknown`: it was either wholly
+  applied or not at all. Give a `:retry_key` and the caller can simply repeat
+  the call with the same key. The key is stored in the tenant's own database,
+  in the same transaction as the write, together with the write's result, so:
+
+    * if the first call committed, the repeat runs nothing and answers the
+      first call's stored result;
+    * if it did not, the repeat runs the write as new;
+    * if the first call is still running, the repeat waits for it.
+
+  A recorded key is answered even when the database has since gone over its
+  quota; only a key not recorded yet is refused for size.
+
+  Using a key again for a different request returns `:conflict`. Keys are kept
+  for at least `retry_key_retention_ms` (24 hours by default); older ones are
+  removed a hundred at a time by later keyed writes to the same database, after
+  which the key is forgotten and a repeat runs again. A result larger than
+  `max_retry_result_bytes` (64 KiB) once stored cannot be kept, so such a call
+  is rolled back with `:quota_exceeded`.
+
+  The keys live in a table named `marionettedb_retry_keys`. Tenant SQL may not
+  name it, `describe/2` and exports leave it out, and it does not count towards
+  the table limit (it does count towards size). If it is dropped it is created
+  again on the next keyed write, and the keys it held are forgotten.
+  A retry key needs the default `access: :write`.
   """
   @spec transaction(db(), Context.t(), [{String.t(), [term()]}], keyword()) ::
           {:ok, [Result.t()]} | {:error, Error.t()}
@@ -158,19 +235,18 @@ defmodule MarionetteDB do
     instance = Instance.fetch!(context.instance)
     policy = instance.policy
 
-    with :ok <- check_count(statements, policy),
+    with {:ok, access, retry_key} <- request_options(opts),
+         :ok <- check_count(statements, policy),
          {:ok, kinds} <- filter_all(statements, policy) do
       kind = if Enum.all?(kinds, &(&1 == :read)), do: :read, else: :write
 
-      execute(
-        instance,
-        db,
-        context,
-        :transaction,
-        statements,
-        kind,
-        limits(policy, opts, policy.transaction_timeout_ms)
-      )
+      execute(instance, db, context, %{
+        mode: :transaction,
+        statements: statements,
+        kind: kind,
+        limits: limits(policy, opts, policy.transaction_timeout_ms, access),
+        retry_key: retry_key
+      })
     end
   end
 
@@ -180,11 +256,18 @@ defmodule MarionetteDB do
     instance = Instance.fetch!(context.instance)
     policy = instance.policy
 
-    # Built here, not by the caller, so these bypass the filter.
-    limits = Schema.limits(limits(policy, [], policy.query_timeout_ms))
+    # Built here, not by the caller, so these bypass the filter. Read through
+    # the read-only account, which can describe while a write holds the other.
+    limits = Schema.limits(limits(policy, [], policy.query_timeout_ms, :read))
 
     with {:ok, results} <-
-           execute(instance, db, context, :batch, Schema.statements("DATABASE()"), :read, limits) do
+           execute(instance, db, context, %{
+             mode: :batch,
+             statements: Schema.statements("DATABASE()"),
+             kind: :read,
+             limits: limits,
+             retry_key: nil
+           }) do
       {:ok, Schema.build(results)}
     end
   end
@@ -220,39 +303,72 @@ defmodule MarionetteDB do
 
   # ---- execution ---------------------------------------------------------
 
-  defp execute(instance, db, context, mode, statements, kind, limits, repaired? \\ false, fresh? \\ false) do
+  defp execute(instance, db, context, request, repaired? \\ false, fresh? \\ false) do
     started = System.monotonic_time()
 
-    with {:ok, record} <- record(instance, db, context, fresh?),
-         {:ok, record} <- quota(instance, record, statements, true) do
-      case Executor.run(instance, record, mode, statements, kind, limits) do
+    with {:ok, record} <- record(instance, db, context, fresh?) do
+      {mode, keyed} = mode(instance, record, request)
+
+      # A retry key already recorded is answered whatever the quota says: the
+      # write it names was applied, and a size refusal would read as "not
+      # applied". Only a request whose key is not recorded yet is refused.
+      {record, mode, kind, refusal} =
+        case quota(instance, record, request.statements, true) do
+          {:ok, record} -> {record, mode, request.kind, nil}
+          {:error, refusal} when keyed != nil -> {record, {:keyed_lookup, keyed}, :read, refusal}
+          {:error, refusal} -> {record, nil, nil, refusal}
+        end
+
+      case mode && Executor.run(instance, record, mode, request.statements, kind, request.limits) do
+        nil ->
+          {:error, refusal}
+
+        {:ok, :not_recorded} ->
+          {:error, refusal}
+
         {:login_refused, _code} when not fresh? ->
           # Our cached record may be stale, or the tenant damaged its own account. Re-read and decide.
-          execute(instance, db, context, mode, statements, kind, limits, repaired?, true)
+          execute(instance, db, context, request, repaired?, true)
 
         {:login_refused, 4151} when not repaired? ->
           # The account is locked though the record says ready: a resume that never
           # reached the host. A tenant cannot lock itself, so nothing needs rebuilding.
           case MarionetteDB.Lifecycle.enforce(instance, record.id) do
-            :ok -> execute(instance, db, context, mode, statements, kind, limits, true, true)
+            :ok -> execute(instance, db, context, request, true, true)
             {:error, _} -> {:error, Error.new(:unavailable, "the storage host refused the connection", 4151)}
           end
 
         {:login_refused, _code} when not repaired? ->
           # The registry says ready but the host refuses the login: repair and try once more.
+          # This is also how a database made before read-only accounts existed gets one.
           with :ok <- Provisioner.repair(instance, record) do
-            execute(instance, db, context, mode, statements, kind, limits, true, true)
+            execute(instance, db, context, request, true, true)
           end
 
         {:login_refused, code} ->
           {:error, Error.new(:unavailable, "the storage host refused the connection", code)}
 
         outcome ->
+          outcome =
+            case outcome do
+              {:replay, hash, stored} -> RetryKey.open(instance, record, keyed, hash, stored)
+              other -> other
+            end
+
           AccessTracker.touch(instance, record.id)
-          emit(instance, mode, kind, outcome, started)
+          emit(instance, request.mode, request.kind, outcome, started)
           outcome
       end
     end
+  end
+
+  # A retry key turns a request into a keyed one, built for this record: the
+  # stored result is sealed with its physical name.
+  defp mode(_instance, _record, %{retry_key: nil, mode: mode}), do: {mode, nil}
+
+  defp mode(instance, record, %{retry_key: key, mode: mode, statements: statements, kind: kind}) do
+    keyed = RetryKey.request(instance, record, key, mode, statements)
+    {if(kind == :ddl, do: {:keyed_ddl, keyed}, else: {:keyed, keyed}), keyed}
   end
 
   defp record(instance, %Handle{id: id} = handle, context, fresh?) do
@@ -322,6 +438,8 @@ defmodule MarionetteDB do
   defp stale?(at), do: DateTime.diff(DateTime.utc_now(), at, :millisecond) > 2_000
 
   defp quota_message(policy, record, over) do
+    policy = Policy.for_database(policy, record)
+
     what =
       Enum.map_join(over, " and ", fn
         :size ->
@@ -468,8 +586,27 @@ defmodule MarionetteDB do
   defp param_bytes(p) when is_binary(p), do: byte_size(p)
   defp param_bytes(_), do: 8
 
-  defp limits(policy, opts, default_timeout) do
+  defp request_options(opts) do
+    access = Keyword.get(opts, :access, :write)
+    retry_key = Keyword.get(opts, :retry_key)
+
+    cond do
+      access not in [:read, :write] ->
+        {:error, Error.new(:invalid_sql, "access must be :read or :write")}
+
+      retry_key != nil and access == :read ->
+        {:error,
+         Error.new(:invalid_sql, "a retry key needs write access; the read-only account cannot store it")}
+
+      true ->
+        with :ok <- RetryKey.check(retry_key), do: {:ok, access, retry_key}
+    end
+  end
+
+  # The account to use travels with the limits to the executor.
+  defp limits(policy, opts, default_timeout, access) do
     %{
+      access: access,
       timeout_ms: tighten(opts[:timeout], default_timeout),
       max_rows: tighten(opts[:max_rows], policy.max_rows),
       max_result_bytes: policy.max_result_bytes,

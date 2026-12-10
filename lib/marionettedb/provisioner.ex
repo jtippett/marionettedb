@@ -12,27 +12,49 @@ defmodule MarionetteDB.Provisioner do
   # A record still "provisioning" after this long is taken over by whoever is waiting.
   @takeover_ms 10_000
 
-  @spec create(Instance.t(), String.t(), String.t()) :: {:ok, Record.t()} | {:error, Error.t()}
-  def create(%Instance{} = instance, tenant_id, key) do
+  @doc """
+  Creates a database. Options: `:name`, a physical name already checked with
+  `MarionetteDB.Credentials.chosen_name/2` (random if absent), and `:limits`, the
+  database's own limits already checked with `MarionetteDB.Policy.database_limits!/1`.
+  """
+  @spec create(Instance.t(), String.t(), String.t(), keyword()) :: {:ok, Record.t()} | {:error, Error.t()}
+  def create(%Instance{} = instance, tenant_id, key, opts \\ []) do
     limit = instance.policy.max_databases_per_tenant
 
     if limit && Instance.registry(instance, :count_live, [tenant_id]) >= limit do
       {:error,
        Error.new(:quota_exceeded, "this tenant already has the maximum number of databases (#{limit})")}
     else
-      record = %Record{
-        id: Base.encode16(:crypto.strong_rand_bytes(16), case: :lower),
-        tenant_id: tenant_id,
-        external_key: key,
-        host_id: instance.host.id,
-        physical_name: Credentials.new_physical_name(),
-        key_id: instance.key_id,
-        created_at: DateTime.utc_now()
-      }
+      record =
+        struct!(
+          %Record{
+            id: Base.encode16(:crypto.strong_rand_bytes(16), case: :lower),
+            tenant_id: tenant_id,
+            external_key: key,
+            host_id: instance.host.id,
+            physical_name: opts[:name] || Credentials.new_physical_name(instance.host.name_prefix),
+            key_id: instance.key_id,
+            created_at: DateTime.utc_now()
+          },
+          Keyword.get(opts, :limits, %{})
+        )
 
       case Instance.registry(instance, :insert, [record]) do
-        {:ok, record} -> build(instance, record)
-        {:error, :conflict} -> await(instance, tenant_id, key, System.monotonic_time(:millisecond) + @wait_ms)
+        {:ok, record} ->
+          build(instance, record)
+
+        {:error, :conflict} ->
+          await(instance, tenant_id, key, System.monotonic_time(:millisecond) + @wait_ms, opts)
+
+        {:error, :name_taken} ->
+          # Two callers creating the same key with the same name converge on one database.
+          case Instance.registry(instance, :fetch, [tenant_id, key]) do
+            {:ok, %Record{physical_name: name}} when name == record.physical_name ->
+              await(instance, tenant_id, key, System.monotonic_time(:millisecond) + @wait_ms, opts)
+
+            _ ->
+              {:error, Error.new(:conflict, "a database with this name already exists")}
+          end
       end
     end
   end
@@ -40,7 +62,7 @@ defmodule MarionetteDB.Provisioner do
   @doc "Waits for a creation already under way, taking it over if it has stalled."
   @spec wait(Instance.t(), String.t(), String.t()) :: {:ok, Record.t()} | {:error, Error.t()}
   def wait(%Instance{} = instance, tenant_id, key),
-    do: await(instance, tenant_id, key, System.monotonic_time(:millisecond) + @wait_ms)
+    do: await(instance, tenant_id, key, System.monotonic_time(:millisecond) + @wait_ms, [])
 
   @doc """
   Restores the physical database and account of a record to what was
@@ -72,8 +94,8 @@ defmodule MarionetteDB.Provisioner do
     started = System.monotonic_time()
 
     with :ok <- provision(instance, record, false),
-         {:ok, secret} <- Instance.secret(instance, record),
-         :ok <- instance.adapter.verify(instance.host, record.physical_name, secret),
+         {:ok, secrets} <- Instance.secrets(instance, record),
+         :ok <- instance.adapter.verify(instance.host, record.physical_name, secrets),
          {:ok, ready} <-
            Instance.registry(instance, :update, [
              record.id,
@@ -95,7 +117,14 @@ defmodule MarionetteDB.Provisioner do
         # suspended or deleted. This worker's late statements may have unlocked
         # or recreated the account, so put the host back to what the record says.
         _ = MarionetteDB.Lifecycle.enforce(instance, record.id)
-        await(instance, record.tenant_id, record.external_key, System.monotonic_time(:millisecond) + @wait_ms)
+
+        await(
+          instance,
+          record.tenant_id,
+          record.external_key,
+          System.monotonic_time(:millisecond) + @wait_ms,
+          []
+        )
 
       {:error, reason} ->
         # Leave the record in "provisioning" with a note. A later open/3 takes it over and retries.
@@ -108,15 +137,15 @@ defmodule MarionetteDB.Provisioner do
   end
 
   defp provision(instance, record, locked?) do
-    policy = instance.policy
-    seconds = div(max(policy.query_timeout_ms, policy.transaction_timeout_ms), 1000) + 5
-
-    with {:ok, secret} <- Instance.secret(instance, record) do
-      instance.adapter.provision(instance.host, record.physical_name, secret, seconds, locked?)
+    with {:ok, secrets} <- Instance.secrets(instance, record) do
+      options = Instance.account_options(instance, record)
+      instance.adapter.provision(instance.host, record.physical_name, secrets, options, locked?)
     end
   end
 
-  defp await(instance, tenant_id, key, deadline) do
+  # `opts` are the creation options, kept in case the record is deleted while
+  # waiting and the creation starts again.
+  defp await(instance, tenant_id, key, deadline, opts) do
     case Instance.registry(instance, :fetch, [tenant_id, key]) do
       {:ok, %Record{state: :ready} = record} ->
         {:ok, Cache.put(instance, record)}
@@ -133,7 +162,7 @@ defmodule MarionetteDB.Provisioner do
 
           true ->
             Process.sleep(@poll_ms)
-            await(instance, tenant_id, key, deadline)
+            await(instance, tenant_id, key, deadline, opts)
         end
 
       {:ok, _other} ->
@@ -141,7 +170,7 @@ defmodule MarionetteDB.Provisioner do
 
       :error ->
         # It was deleted while we waited. Start again.
-        create(instance, tenant_id, key)
+        create(instance, tenant_id, key, opts)
     end
   end
 
@@ -158,7 +187,7 @@ defmodule MarionetteDB.Provisioner do
 
       {:error, :stale} ->
         Process.sleep(@poll_ms)
-        await(instance, record.tenant_id, record.external_key, deadline)
+        await(instance, record.tenant_id, record.external_key, deadline, [])
     end
   end
 

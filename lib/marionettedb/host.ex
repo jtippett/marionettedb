@@ -13,8 +13,15 @@ defmodule MarionetteDB.Host do
       normally the gateway network pattern.
     * `:provisioner` - `[username:, password:]`. This account is equivalent to root on the host.
     * `:canceller` - `[username:, password:]` with `CONNECTION ADMIN` only.
-    * `:reader` - optional `[username:, password:]` with `SELECT` on `` `vdb%`.* `` only. Needed for
-      admin inspection, admin SQL and export.
+    * `:reader` - optional `[username:, password:]` with `SELECT` on `` `<prefix>%`.* `` only. Needed
+      for admin inspection, admin SQL and export.
+    * `:name_prefix` - the start of every database and account name this instance makes,
+      `"vdb"` by default: a lowercase letter, then up to 15 lowercase letters and digits.
+      Instances that share a server with different prefixes do not see each other's
+      databases. The service accounts' grants must cover `` `<prefix>%`.* ``.
+    * `:require_primary_keys` - when true, the start-up check also requires the server
+      variable `innodb_force_primary_key` to be ON, so that every tenant table has a
+      primary key. Default false.
   """
 
   @enforce_keys [:id, :hostname, :provisioner, :canceller]
@@ -28,7 +35,9 @@ defmodule MarionetteDB.Host do
     ssl: [],
     allow_insecure_tls: false,
     account_host: "%",
-    connect_timeout: 5_000
+    connect_timeout: 5_000,
+    name_prefix: "vdb",
+    require_primary_keys: false
   ]
 
   @type t :: %__MODULE__{}
@@ -39,6 +48,12 @@ defmodule MarionetteDB.Host do
     host = if host.ssl == true, do: %{host | ssl: []}, else: host
     host.account_host =~ ~r/\A[A-Za-z0-9_.:%-]+\z/ or raise ArgumentError, "invalid :account_host"
     host.id =~ ~r/\A[A-Za-z0-9_.-]+\z/ or raise ArgumentError, "invalid host :id"
+
+    MarionetteDB.Credentials.valid_prefix?(host.name_prefix) or
+      raise ArgumentError,
+            ":name_prefix must be a lowercase letter followed by up to 15 lowercase letters and digits"
+
+    is_boolean(host.require_primary_keys) or raise ArgumentError, ":require_primary_keys must be a boolean"
 
     verified?(host.ssl) or host.allow_insecure_tls == true or
       raise ArgumentError,

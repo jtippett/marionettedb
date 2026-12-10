@@ -6,7 +6,8 @@ defmodule MarionetteDB.Filter do
   filter protects availability: it keeps tenants away from the few things the
   server lets any account do (changing its own session limits, `DATA DIRECTORY`,
   `XA`, user locks, server-wide `SHOW`), and it rejects anything it cannot
-  tokenize with certainty.
+  tokenize with certainty. It also keeps tenant SQL away from the table that
+  holds retry keys (`marionettedb_retry_keys`), whatever the letter case.
 
   It is not a parser. It relies on two facts the adapter guarantees: every
   statement is sent as a single prepared statement, which the server refuses to
@@ -220,6 +221,7 @@ defmodule MarionetteDB.Filter do
          :ok <- no_denied_words(tokens),
          :ok <- no_denied_calls(tokens),
          :ok <- no_server_metadata(tokens),
+         :ok <- no_reserved_names(tokens),
          {:ok, kind} <- tokens |> Enum.drop_while(&(&1 == {:punct, ?(})) |> leading(),
          :ok <- no_denied_ddl(kind, tokens) do
       {:ok, kind}
@@ -301,6 +303,21 @@ defmodule MarionetteDB.Filter do
 
   defp no_server_metadata([_ | rest]), do: no_server_metadata(rest)
   defp no_server_metadata([]), do: :ok
+
+  @reserved String.upcase(MarionetteDB.RetryKey.table())
+
+  defp no_reserved_names(tokens) do
+    reserved? =
+      Enum.any?(tokens, fn
+        {:word, w} -> w == @reserved
+        {:ident, text} -> String.upcase(text, :ascii) == @reserved
+        _ -> false
+      end)
+
+    if reserved?,
+      do: {:error, "#{MarionetteDB.RetryKey.table()} is reserved for MarionetteDB's own use"},
+      else: :ok
+  end
 
   defp no_denied_ddl(:ddl, tokens) do
     case Enum.find(tokens, &match?({:word, w} when w in @denied_ddl_words, &1)) do

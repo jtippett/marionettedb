@@ -73,8 +73,9 @@ defmodule MarionetteDB.ReconcilerTest do
 
     test "a worker that died after creating everything but before publishing", c do
       record = insert_record(c.instance, c.ctx, "late", %{})
-      secret = elem(Instance.secret(c.instance, record), 1)
-      :ok = c.instance.adapter.provision(c.instance.host, record.physical_name, secret, 30)
+      {:ok, secrets} = Instance.secrets(c.instance, record)
+      options = Instance.account_options(c.instance, record)
+      :ok = c.instance.adapter.provision(c.instance.host, record.physical_name, secrets, options)
       assert findings(c.instance, record.physical_name) == [stalled_provisioning: :repaired]
       assert {:ok, _} = MarionetteDB.open(c.ctx, "late")
     end

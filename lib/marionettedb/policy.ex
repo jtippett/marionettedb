@@ -1,5 +1,23 @@
 defmodule MarionetteDB.Policy do
-  @moduledoc "Limits applied to every database of an instance. Callers may tighten them per call, never loosen."
+  @moduledoc """
+  Limits applied to every database of an instance. Callers may tighten them per
+  call, never loosen.
+
+  `max_database_bytes`, `max_tables` and `max_write_connections` are defaults: a
+  database may carry its own values, given when it is created or later with
+  `MarionetteDB.Admin.set_limits/3`. A database with its own size limit has a
+  file-space limit of three times that, whatever `max_allocated_bytes` says.
+
+    * `max_write_connections` - concurrent connections of a database's read-write account (1).
+    * `max_read_connections` - concurrent connections of its read-only account (4).
+      A changed connection limit reaches existing databases' accounts at the next reconciler run.
+    * `auto_purge` - whether the background worker drops databases whose retention has run
+      out (true). Set it to false when the application keeps its own deletion clock and calls
+      `MarionetteDB.Admin.purge/2` itself.
+    * `retry_key_retention_ms` - how long a retry key is kept at least (24 hours). See
+      `MarionetteDB.transaction/4`.
+    * `max_retry_result_bytes` - the largest result a retry key stores (64 KiB).
+  """
 
   defstruct query_timeout_ms: 10_000,
             transaction_timeout_ms: 20_000,
@@ -26,10 +44,65 @@ defmodule MarionetteDB.Policy do
             max_allocated_bytes: nil,
             max_tables: 100,
             quota_action: :restrict,
-            stats_batch: 100
+            stats_batch: 100,
+            # Connections each database's accounts may hold at once.
+            max_write_connections: 1,
+            max_read_connections: 4,
+            auto_purge: true,
+            retry_key_retention_ms: 24 * 3_600_000,
+            max_retry_result_bytes: 65_536
 
   @type t :: %__MODULE__{}
 
   @spec new(keyword()) :: t()
-  def new(opts \\ []), do: struct!(__MODULE__, opts)
+  def new(opts \\ []) do
+    policy = struct!(__MODULE__, opts)
+
+    for key <- [:max_write_connections, :max_read_connections],
+        not (is_integer(Map.fetch!(policy, key)) and Map.fetch!(policy, key) > 0),
+        do: raise(ArgumentError, "#{inspect(key)} must be a positive integer")
+
+    policy
+  end
+
+  @database_limits [:max_database_bytes, :max_tables, :max_write_connections]
+
+  @doc false
+  # Checks per-database limits given by the application: each a positive
+  # integer, or nil for the instance default.
+  @spec database_limits!(keyword() | map()) :: map()
+  def database_limits!(limits) do
+    limits = Map.new(limits)
+
+    for {key, value} <- limits do
+      key in @database_limits or
+        raise ArgumentError,
+              "unknown database limit #{inspect(key)}; expected one of #{inspect(@database_limits)}"
+
+      value == nil or (is_integer(value) and value > 0) or
+        raise ArgumentError, "#{inspect(key)} must be a positive integer or nil"
+    end
+
+    limits
+  end
+
+  @doc false
+  # The policy as it applies to one database: its own limits in place of the
+  # instance's. A database with its own size limit has a file-space limit of
+  # three times that.
+  @spec for_database(t(), map()) :: t()
+  def for_database(%__MODULE__{} = policy, record) do
+    policy =
+      Enum.reduce([:max_tables, :max_write_connections], policy, fn key, acc ->
+        case Map.get(record, key) do
+          nil -> acc
+          value -> Map.put(acc, key, value)
+        end
+      end)
+
+    case Map.get(record, :max_database_bytes) do
+      nil -> policy
+      bytes -> %{policy | max_database_bytes: bytes, max_allocated_bytes: nil}
+    end
+  end
 end

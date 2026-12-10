@@ -6,12 +6,15 @@ defmodule MarionetteDB.Schema do
 
   @doc "`scope` is a trusted SQL expression naming the database: `DATABASE()` or a quoted validated name."
   def statements(scope) do
+    # The retry-key table is the library's bookkeeping and is not shown.
+    hidden = "AND table_name <> '#{MarionetteDB.RetryKey.table()}'"
+
     [
       {"SELECT table_name, column_name, column_type, is_nullable, column_default, column_key, extra " <>
-         "FROM information_schema.columns WHERE table_schema = #{scope} ORDER BY table_name, ordinal_position",
-       []},
+         "FROM information_schema.columns WHERE table_schema = #{scope} #{hidden} " <>
+         "ORDER BY table_name, ordinal_position", []},
       {"SELECT table_name, index_name, non_unique, column_name FROM information_schema.statistics " <>
-         "WHERE table_schema = #{scope} ORDER BY table_name, index_name, seq_in_index", []},
+         "WHERE table_schema = #{scope} #{hidden} ORDER BY table_name, index_name, seq_in_index", []},
       {"SELECT VERSION()", []}
     ]
   end

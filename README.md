@@ -1,6 +1,6 @@
 # MarionetteDB
 
-Private, persistent SQL databases on a shared MariaDB server: one real database and one restricted account per logical key, for example one per AI conversation thread. Agents write native MariaDB SQL; the application never handles credentials, physical names or connections.
+Private, persistent SQL databases on a shared MariaDB server: one real database and two restricted accounts (read-write and read-only) per logical key, for example one per AI conversation thread. Agents write native MariaDB SQL; the application never handles credentials, physical names or connections.
 
 **Status:** 0.1.0, for trying out. Phases 2 and 3 of the [specification](https://github.com/jtippett/marionettedb/blob/main/marionettedb-v1-spec.md) are implemented: the safe execution core, and lifecycle and administration. Hardening is under way: fault injection, verified TLS, a capacity benchmark, credential rotation and independent review are done; runbooks and testing across several machines are not. Not ready for production.
 
@@ -55,6 +55,19 @@ context = MarionetteDB.Context.new(MyApp.MDB, tenant_id: "acme")
   ])
 
 {:ok, schema} = MarionetteDB.describe(db, context)
+
+# A read through the read-only account, which the server holds to SELECT.
+{:ok, result} = MarionetteDB.query(db, context, "SELECT COUNT(*) FROM memories", [], access: :read)
+
+# A write that is safe to repeat: on :outcome_unknown, call again with the same key.
+{:ok, _} =
+  MarionetteDB.query(db, context, "INSERT INTO memories (content) VALUES (?)", ["Once"],
+    retry_key: "msg-8812")
+
+# A database with its own name on the server and its own limits.
+{:ok, orders} =
+  MarionetteDB.open(context, "orders", create: true, name: "vdb-orders",
+    limits: [max_database_bytes: 500 * 1_048_576, max_tables: 20, max_write_connections: 2])
 ```
 
 Every call returns `{:ok, value}` or `{:error, %MarionetteDB.Error{category: ..., message: ...}}`. The message is safe to show to an agent.
@@ -62,14 +75,16 @@ Every call returns `{:ok, value}` or `{:error, %MarionetteDB.Error{category: ...
 ## What is implemented
 
 - **Provisioning on demand.** `open/3` with `create: true` reserves a registry record, creates the database and account, verifies the grants, and publishes it. Concurrent creates of one key converge on one database.
-- **Engine-enforced isolation.** One account per database, with grants on that database only. The test suite attacks as a tenant account directly, with no gateway in the way.
+- **Engine-enforced isolation.** Two accounts per database, with grants on that database only: a read-write account and a read-only one holding only `SELECT`. A call says which it needs with `access: :read` or `:write` (the default). A read-only transaction would not do: inside one, MariaDB refuses `INSERT`, `UPDATE` and `DELETE` but still runs `CREATE`, `ALTER`, `TRUNCATE` and `DROP`. The test suite attacks as both accounts directly, with no gateway in the way.
 - **Statement filter.** A lexical filter that blocks what grants cannot (`SET`, `XA`, `DATA DIRECTORY`, user locks, executable comments). It is fuzzed against the real server in the test suite.
 - **Bounded execution.** One short-lived connection per request, prepared statements only, a deadline with server-side cancellation, and results read through a cursor up to a row and byte limit.
 - **Honest outcomes.** A write whose response is lost returns `:outcome_unknown` and is never replayed.
-- **Derived credentials.** Tenant passwords are computed from a master key and never stored. One database's password, or the master key itself, can be rotated while everything stays in use.
+- **Retry keys.** With `retry_key:` a write or transaction stores its key and result in the tenant's database in the same transaction, so repeating the call with the same key answers the first result instead of running again. This settles `:outcome_unknown`. A recorded key is answered even if the database has gone over its quota since; only a new key is refused for size. See `MarionetteDB.transaction/4`.
+- **Derived credentials.** Tenant passwords are computed from a master key and never stored, a different one for each account. One database's passwords, or the master key itself, can be rotated while everything stays in use.
 - **Self-repair.** A tenant that drops its own database or changes its own password is restored on the next request.
 - **Registry.** A behaviour with an Ecto implementation and an in-memory one for tests.
-- **Lifecycle.** Suspend, resume, delete with a retention period, restore, and purge. Suspension locks the account and kills its sessions on the server, so it takes effect on every gateway node at once.
+- **Lifecycle.** Suspend, resume, delete with a retention period, restore, and purge. Suspension locks both accounts and kills their sessions on the server, so it takes effect on every gateway node at once.
+- **Per-database limits and names.** Size, table count and write connections can be set per database, at creation or later. A database can be given its name on the server. Each instance has a name prefix, so several can share one server.
 - **Administration.** An inventory of every database, schema inspection, read-only SQL that can join across tenant databases, and size measurement in bounded background batches.
 - **Audit.** Every privileged read and lifecycle operation is recorded before and after it happens; if the record cannot be written, the action is refused.
 - **Export.** A streaming logical dump of one database to a configured destination, read from one consistent snapshot while the database stays in use.
@@ -99,23 +114,29 @@ admin = MarionetteDB.Admin.Context.new(MyApp.MDB,
 {:ok, %{location: path}} = MarionetteDB.Admin.export(admin, id, :local)
 {:ok, _} = MarionetteDB.Admin.delete(admin, id, confirmation: "thread-123")   # the database's key
 {:ok, _} = MarionetteDB.Admin.restore(admin, id)                              # within the retention period
+{:ok, _} = MarionetteDB.Admin.purge(admin, id)                                # a deleted database, now
+{:ok, _} = MarionetteDB.Admin.set_limits(admin, id, max_write_connections: 3) # nil restores the default
 {:ok, findings} = MarionetteDB.Admin.reconcile(admin)
-{:ok, _} = MarionetteDB.Admin.rotate_credentials(admin, id)                   # a new password for one database
+{:ok, _} = MarionetteDB.Admin.rotate_credentials(admin, id)                   # new passwords for one database
 ```
 
 | Capability | Allows |
 |---|---|
 | `:inventory` | `list`, `get`, `stats` |
 | `:read_content` | `describe`, `query` |
-| `:operate` | `suspend`, `resume`, `export`, `delete`, `restore`, `reconcile`, `rotate_credentials`, `rotate_outdated` |
+| `:operate` | `suspend`, `resume`, `export`, `delete`, `purge`, `restore`, `set_limits`, `reconcile`, `rotate_credentials`, `rotate_outdated` |
 
-**Deletion** keeps the data for `deletion_retention_ms` (7 days by default). `restore/2` returns the database suspended. After the period a background worker drops the database and account. Deleted data remains in host backups until those expire.
+**Deletion** keeps the data for `deletion_retention_ms` (7 days by default). `restore/2` returns the database suspended. After the period a background worker drops the database and its accounts. Deleted data remains in host backups until those expire. An application that keeps its own deletion clock sets `auto_purge: false` in the policy, so the worker never purges, and calls `purge/2` itself; it drops a deleted database at once, whatever its retention.
 
-**Credentials.** Tenant passwords are derived from the master key and never stored. `rotate_credentials/2` gives one database a new password and ends its open sessions. To replace the master key, start every node with the new key as `:master_key` and the old one in `:previous_master_keys`, call `MarionetteDB.Admin.rotate_outdated/2` until it reports `remaining: false` (about 10 ms per database; it can be stopped and resumed), then remove the old key. Each record names the key that made its password, so a node that lacks that key answers `:unavailable` rather than guessing.
+**Credentials.** Tenant passwords are derived from the master key and never stored. `rotate_credentials/2` gives one database's two accounts new passwords and ends their open sessions. To replace the master key, start every node with the new key as `:master_key` and the old one in `:previous_master_keys`, call `MarionetteDB.Admin.rotate_outdated/2` until it reports `remaining: false` (about 10 ms per database; it can be stopped and resumed), then remove the old key. Each record names the key that made its password, so a node that lacks that key answers `:unavailable` rather than guessing.
 
-**Background work.** Each instance runs a worker that purges expired deletions and measures sizes every `maintenance_interval_ms` (60 seconds) and reconciles every `reconcile_interval_ms` (10 minutes). Set either to `nil` to turn it off. Every node may run one.
+**Background work.** Each instance runs a worker that purges expired deletions (unless `auto_purge` is false) and measures sizes every `maintenance_interval_ms` (60 seconds) and reconciles every `reconcile_interval_ms` (10 minutes). Set either to `nil` to turn it off. Every node may run one.
 
-**Quotas are soft.** A database measured over `max_database_bytes` is restricted: reads, `DELETE`, `TRUNCATE` and `DROP` keep working, and statements that add or rewrite data or schema return `:quota_exceeded` with a message telling the agent how to free space. Over `max_tables`, only `CREATE TABLE` is refused. The restriction lifts by itself once a measurement shows the database back under its limit; a refused statement triggers a fresh measurement, at most every 2 seconds. Size means space in use (allocated less free), so deleting rows counts within a few seconds, although the file on disk only shrinks on `TRUNCATE`, `DROP` or a rebuild. The files themselves are limited by `max_allocated_bytes` (three times `max_database_bytes` unless set): over it, the message tells the agent to `TRUNCATE`, `DROP` or run `ALTER TABLE <name> FORCE`, which stays allowed. Both figures come from server statistics that can lag a bulk change by tens of seconds. A tenant can overshoot between background measurements, and other nodes pick up a new measurement within the registry cache time (5 seconds). `quota_action` can also be `:suspend` or `:report`.
+**Limits per database.** `max_database_bytes`, `max_tables` and `max_write_connections` in the policy are defaults. A database can have its own, given to `open/3` with `create: true, limits: [...]` or changed with `set_limits/3`, which also changes the account's connection limit on the server. A database with its own size limit has a file-space limit of three times that. The read-only account may hold `max_read_connections` connections (4), the read-write one `max_write_connections` (1); a request that finds them all in use waits up to `busy_wait_ms` and then answers `:busy`.
+
+**Names.** Databases are named `vdb` and 24 random hex characters unless `open/3` is given `name:`: the prefix, `-`, and lowercase letters and digits, 64 bytes at most, never reused. The read-only account is the database's name with `_ro` added. The prefix is the host's `:name_prefix` (`vdb` by default); instances that share a server with different prefixes, for example developer checkouts and CI, never report each other's databases as orphans, as long as neither prefix plus `-` begins the other's names (`vdb` and `vdbci` are fine together). The service accounts' grants must cover `` `<prefix>%`.* ``.
+
+**Quotas are soft.** A database measured over its `max_database_bytes` is restricted: reads, `DELETE`, `TRUNCATE` and `DROP` keep working, and statements that add or rewrite data or schema return `:quota_exceeded` with a message telling the agent how to free space. Over `max_tables`, only `CREATE TABLE` is refused. The restriction lifts by itself once a measurement shows the database back under its limit; a refused statement triggers a fresh measurement, at most every 2 seconds. Size means space in use (allocated less free), so deleting rows counts within a few seconds, although the file on disk only shrinks on `TRUNCATE`, `DROP` or a rebuild. The files themselves are limited by `max_allocated_bytes` (three times `max_database_bytes` unless set): over it, the message tells the agent to `TRUNCATE`, `DROP` or run `ALTER TABLE <name> FORCE`, which stays allowed. Both figures come from server statistics that can lag a bulk change by tens of seconds. A tenant can overshoot between background measurements, and other nodes pick up a new measurement within the registry cache time (5 seconds). `quota_action` can also be `:suspend` or `:report`.
 
 **Restoring an export.** The dump names no database. Load it into an empty one with the stock client:
 
@@ -138,9 +159,11 @@ max_tmp_total_space_usage       = 2147483648
 # sql_mode must keep STRICT_TRANS_TABLES and must not add ANSI_QUOTES or NO_BACKSLASH_ESCAPES
 ```
 
+With `require_primary_keys: true` in the host options, `innodb_force_primary_key = ON` is required too, so that every tenant table has a primary key. It is off by default.
+
 Also set per-session defaults (`max_session_mem_used`, `max_tmp_session_space_usage`, `max_recursive_iterations`); see [test/support/my.cnf](https://github.com/jtippett/marionettedb/blob/main/test/support/my.cnf).
 
-Three service accounts are used. The provisioning account is equivalent to root on the host; protect it accordingly. The reader is optional and only needed for admin inspection, admin SQL and export; it must not have global `SELECT`.
+Three service accounts are used. The provisioning account is equivalent to root on the host; protect it accordingly. The reader is optional and only needed for admin inspection, admin SQL and export; it must not have global `SELECT`. The grants below are for the default prefix `vdb`; with another `:name_prefix`, grant on `` `<prefix>%`.* `` instead.
 
 ```sql
 CREATE USER 'vdb_prov'@'<gateway>' IDENTIFIED BY '…' REQUIRE SSL;
@@ -165,7 +188,7 @@ Every call returns `{:ok, value}` or `{:error, %MarionetteDB.Error{}}`; none rai
 | Failure | What callers see | What happens next |
 |---|---|---|
 | Connection lost before a write was sent, or before `COMMIT` | `:unavailable`, with "not applied" | Nothing was changed. Safe to retry |
-| Connection lost after a write or `COMMIT` was sent | `:outcome_unknown` | The change is either wholly applied or not at all. The gateway never retries; the caller must check |
+| Connection lost after a write or `COMMIT` was sent | `:outcome_unknown` | The change is either wholly applied or not at all. The gateway never retries. A call made with a `retry_key` can be repeated with the same key; otherwise the caller must check |
 | Server stops answering | `:timeout` if the server confirms it stopped the statement, otherwise `:outcome_unknown` for writes | The session is killed after the deadline plus `cancel_grace_ms`. A caller never waits longer |
 | Storage host down | `:unavailable` | Suspend, resume and delete are recorded in the registry and refuse requests on this node at once; the reconciler applies them to the host when it is back |
 | Registry down | Databases used within the last `registry_ttl_ms` (5 s) keep working; then `:unavailable` | Nothing to repair |
@@ -173,11 +196,11 @@ Every call returns `{:ok, value}` or `{:error, %MarionetteDB.Error{}}`; none rai
 | The calling process is killed mid-statement | (no caller) | The server session is ended at once |
 | A worker dies while creating or purging a database | `:unavailable` for that call | The next `open/3` with `create: true` finishes a creation; the maintenance worker finishes a purge |
 
-These are tested by breaking the connection at every point of a write, a transaction, a schema change, a creation and a purge in turn ([test/fault_test.exs](https://github.com/jtippett/marionettedb/blob/main/test/fault_test.exs)).
+These are tested by breaking the connection at every point of a write, a transaction, a schema change, a creation, a purge and a keyed write in turn ([test/fault_test.exs](https://github.com/jtippett/marionettedb/blob/main/test/fault_test.exs)).
 
 ## Registry
 
-With Ecto, add a migration that calls `MarionetteDB.Registry.Ecto.Migration.up/0` and `MarionetteDB.Audit.Ecto.Migration.up/0`, and configure `registry: {MarionetteDB.Registry.Ecto, MyApp.Repo}` and `audit: {MarionetteDB.Audit.Ecto, MyApp.Repo}`. Without an `:audit` option, audit entries are only emitted as telemetry events and nothing is kept. The registry belongs in the application's own database, not on the tenant storage host.
+With Ecto, add a migration that calls `MarionetteDB.Registry.Ecto.Migration.up/0` and `MarionetteDB.Audit.Ecto.Migration.up/0` (a registry made by 0.1 needs `upgrade_from_0_1/0`; see the [changelog](https://github.com/jtippett/marionettedb/blob/main/CHANGELOG.md)), and configure `registry: {MarionetteDB.Registry.Ecto, MyApp.Repo}` and `audit: {MarionetteDB.Audit.Ecto, MyApp.Repo}`. Without an `:audit` option, audit entries are only emitted as telemetry events and nothing is kept. The registry belongs in the application's own database, not on the tenant storage host.
 
 ## Running the tests
 

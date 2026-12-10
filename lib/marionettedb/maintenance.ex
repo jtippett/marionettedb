@@ -1,7 +1,8 @@
 defmodule MarionetteDB.Maintenance do
   @moduledoc false
-  # The background worker: purges databases whose retention has run out,
-  # measures sizes a batch at a time, and runs the reconciler. Every node may
+  # The background worker: purges databases whose retention has run out (unless
+  # the policy's auto_purge is off), measures sizes a batch at a time, and runs
+  # the reconciler. Every node may
   # run one; all of the work is idempotent and guarded by compare-and-set.
   use GenServer
   require Logger
@@ -26,7 +27,7 @@ defmodule MarionetteDB.Maintenance do
   @impl true
   def handle_info(:tick, state) do
     instance = Instance.fetch!(state.instance)
-    guarded(:purge, fn -> Lifecycle.purge_due(instance) end)
+    if instance.policy.auto_purge, do: guarded(:purge, fn -> Lifecycle.purge_due(instance) end)
     guarded(:stats, fn -> Stats.collect(instance) end)
 
     now = System.monotonic_time(:millisecond)

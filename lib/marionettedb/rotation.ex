@@ -1,6 +1,6 @@
 defmodule MarionetteDB.Rotation do
   @moduledoc false
-  # Replaces a database's password. The record changes first (a higher
+  # Replaces a database's passwords, both accounts' at once. The record changes first (a higher
   # credential version, made with the current master key), then the account on
   # the host. If the host step fails, the next request finds its login refused,
   # reads the record again and repairs the account, so the two cannot stay apart.
@@ -83,8 +83,8 @@ defmodule MarionetteDB.Rotation do
   # two rotations racing cannot leave the host on the older password.
   defp apply_to_host(instance, record, attempts) do
     result =
-      with {:ok, secret} <- Instance.secret(instance, record) do
-        instance.adapter.set_password(instance.host, record.physical_name, secret)
+      with {:ok, secrets} <- Instance.secrets(instance, record) do
+        instance.adapter.set_password(instance.host, record.physical_name, secrets)
       end
 
     case Instance.registry(instance, :fetch_by_id, [record.id]) do

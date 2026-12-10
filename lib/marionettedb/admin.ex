@@ -25,6 +25,7 @@ defmodule MarionetteDB.Admin do
     Filter,
     Instance,
     Lifecycle,
+    Policy,
     Reconciler,
     Rotation,
     Schema,
@@ -169,6 +170,36 @@ defmodule MarionetteDB.Admin do
     end)
   end
 
+  @doc """
+  Drops a deleted database from the storage host now, whatever its retention
+  period: the database and both its accounts are removed and the record is
+  marked deleted. Only a database awaiting deletion (or one whose purge was
+  interrupted) can be purged; this cannot be undone.
+
+  This is for an application that keeps its own deletion clock: it sets
+  `auto_purge: false` in the policy, so the background worker never purges,
+  and calls this when its own retention runs out.
+  """
+  @spec purge(Context.t(), String.t()) :: result(map())
+  def purge(%Context{} = context, id) do
+    operate(context, :purge, id, fn instance ->
+      with {:ok, record} <- Lifecycle.fetch(instance, id), do: Lifecycle.purge(instance, record)
+    end)
+  end
+
+  @doc """
+  Changes a database's own limits: `max_database_bytes`, `max_tables` and
+  `max_write_connections`. `nil` restores the instance default; limits not named
+  stay as they are. The connection limit is applied to the server at once (open
+  sessions are not affected); the size and table limits take effect at the next
+  measurement. An invalid limit raises `ArgumentError`.
+  """
+  @spec set_limits(Context.t(), String.t(), keyword()) :: result(map())
+  def set_limits(%Context{} = context, id, limits) do
+    limits = Policy.database_limits!(limits)
+    operate(context, :set_limits, id, &Lifecycle.set_limits(&1, id, limits))
+  end
+
   @doc "Undoes a delete within the retention period. The database comes back suspended; `resume/2` reopens it."
   @spec restore(Context.t(), String.t()) :: result(map())
   def restore(%Context{} = context, id), do: operate(context, :restore, id, &Lifecycle.restore(&1, id))
@@ -234,6 +265,8 @@ defmodule MarionetteDB.Admin do
                  suspend: 2,
                  resume: 2,
                  delete: 3,
+                 purge: 2,
+                 set_limits: 3,
                  restore: 2,
                  export: 3,
                  reconcile: 1,
@@ -302,6 +335,18 @@ defmodule MarionetteDB.Admin do
 
   def restore(a0, a1) do
     super(a0, a1)
+  rescue
+    MarionetteDB.RegistryError -> MarionetteDB.RegistryError.unavailable()
+  end
+
+  def purge(a0, a1) do
+    super(a0, a1)
+  rescue
+    MarionetteDB.RegistryError -> MarionetteDB.RegistryError.unavailable()
+  end
+
+  def set_limits(a0, a1, a2) do
+    super(a0, a1, a2)
   rescue
     MarionetteDB.RegistryError -> MarionetteDB.RegistryError.unavailable()
   end
@@ -381,7 +426,7 @@ defmodule MarionetteDB.Admin do
   # Databases the SQL names by physical name rather than through a placeholder
   # still belong in the audit entry.
   defp named_directly(instance, sql) do
-    ~r/vdb[0-9a-f]{24}/
+    ~r/#{instance.host.name_prefix}(?:[0-9a-f]{24}|-[a-z0-9]+)/
     |> Regex.scan(sql)
     |> List.flatten()
     |> Enum.uniq()
@@ -427,6 +472,8 @@ defmodule MarionetteDB.Admin do
        Error.new(:forbidden, "the confirmation does not match the database's key; nothing was deleted")}
 
   defp info(%Record{} = record, instance, context) do
+    limits = Policy.for_database(instance.policy, record)
+
     base = %{
       id: record.id,
       tenant_id: record.tenant_id,
@@ -442,6 +489,7 @@ defmodule MarionetteDB.Admin do
       stats_at: record.stats_at,
       credential_version: record.credential_version,
       current_key: record.key_id == instance.key_id,
+      limits: Map.take(limits, [:max_database_bytes, :max_tables, :max_write_connections]),
       over_quota: Stats.over(instance.policy, record),
       restricted: instance.policy.quota_action == :restrict and Stats.over(instance.policy, record) != [],
       note: record.last_error

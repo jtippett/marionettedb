@@ -123,7 +123,7 @@ defmodule MarionetteDB.Lifecycle do
            end) do
       result =
         with :ok <- host(instance.adapter.drop(instance.host, record.physical_name)),
-             {:ok, %{database: false, account: false}} <-
+             {:ok, %{database: false, account: false, read_account: false}} <-
                instance.adapter.exists(instance.host, record.physical_name) do
           cas(instance, id, fn
             %Record{state: :purging} -> {:update, %{state: :deleted, purge_after: nil, last_error: nil}}
@@ -148,6 +148,33 @@ defmodule MarionetteDB.Lifecycle do
       end
 
       result
+    end
+  end
+
+  @doc """
+  Changes a database's own limits (`nil` restores the instance default) and
+  applies its connection limit to the host. If the host cannot be reached the
+  change stays recorded; the reconciler applies it later.
+  """
+  @spec set_limits(Instance.t(), String.t(), map()) :: {:ok, Record.t()} | {:error, Error.t()}
+  def set_limits(%Instance{} = instance, id, limits) when is_map(limits) do
+    with {:ok, record} <-
+           cas(instance, id, fn
+             %Record{state: state} when state in [:ready, :suspended, :pending_deletion] ->
+               {:update, limits}
+
+             record ->
+               wrong_state(record)
+           end),
+         :ok <-
+           recorded(
+             instance.adapter.set_connections(
+               instance.host,
+               record.physical_name,
+               Instance.account_options(instance, record)
+             )
+           ) do
+      {:ok, record}
     end
   end
 
