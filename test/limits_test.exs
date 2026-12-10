@@ -158,5 +158,29 @@ defmodule MarionetteDB.LimitsTest do
       assert message =~ "size limit"
       assert {:ok, _} = MarionetteDB.query(large, ctx, "INSERT INTO a VALUES (1)")
     end
+
+    test "a recorded retry key is answered even when the database is over its size limit", %{ctx: ctx} do
+      admin = Admin.Context.new(VDB.PerDatabase, principal: "ops", capabilities: [:inventory, :operate])
+      {:ok, db} = MarionetteDB.open(ctx, "keyed", create: true)
+      {:ok, _} = MarionetteDB.query(db, ctx, "CREATE TABLE k (id BIGINT PRIMARY KEY AUTO_INCREMENT, n INT)")
+      insert = fn key -> MarionetteDB.query(db, ctx, "INSERT INTO k (n) VALUES (7)", [], retry_key: key) end
+      count = fn -> elem(MarionetteDB.query(db, ctx, "SELECT COUNT(*) FROM k"), 1).rows end
+
+      # The first answer was lost; meanwhile the database went over its limit.
+      assert {:ok, first} = insert.("applied")
+      {:ok, _} = Admin.set_limits(admin, db.id, max_database_bytes: 1)
+      {:ok, _} = Admin.stats(admin, db.id)
+
+      assert {:ok, ^first} = insert.("applied")
+      assert count.() == [[1]]
+
+      # A key not yet recorded, and an unkeyed write, are refused as before.
+      assert {:error, %Error{category: :quota_exceeded}} = insert.("new")
+
+      assert {:error, %Error{category: :quota_exceeded}} =
+               MarionetteDB.query(db, ctx, "INSERT INTO k (n) VALUES (8)")
+
+      assert count.() == [[1]]
+    end
   end
 end

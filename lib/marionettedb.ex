@@ -213,6 +213,9 @@ defmodule MarionetteDB do
     * if it did not, the repeat runs the write as new;
     * if the first call is still running, the repeat waits for it.
 
+  A recorded key is answered even when the database has since gone over its
+  quota; only a key not recorded yet is refused for size.
+
   Using a key again for a different request returns `:conflict`. Keys are kept
   for at least `retry_key_retention_ms` (24 hours by default); older ones are
   removed a hundred at a time by later keyed writes to the same database, after
@@ -303,11 +306,26 @@ defmodule MarionetteDB do
   defp execute(instance, db, context, request, repaired? \\ false, fresh? \\ false) do
     started = System.monotonic_time()
 
-    with {:ok, record} <- record(instance, db, context, fresh?),
-         {:ok, record} <- quota(instance, record, request.statements, true) do
+    with {:ok, record} <- record(instance, db, context, fresh?) do
       {mode, keyed} = mode(instance, record, request)
 
-      case Executor.run(instance, record, mode, request.statements, request.kind, request.limits) do
+      # A retry key already recorded is answered whatever the quota says: the
+      # write it names was applied, and a size refusal would read as "not
+      # applied". Only a request whose key is not recorded yet is refused.
+      {record, mode, kind, refusal} =
+        case quota(instance, record, request.statements, true) do
+          {:ok, record} -> {record, mode, request.kind, nil}
+          {:error, refusal} when keyed != nil -> {record, {:keyed_lookup, keyed}, :read, refusal}
+          {:error, refusal} -> {record, nil, nil, refusal}
+        end
+
+      case mode && Executor.run(instance, record, mode, request.statements, kind, request.limits) do
+        nil ->
+          {:error, refusal}
+
+        {:ok, :not_recorded} ->
+          {:error, refusal}
+
         {:login_refused, _code} when not fresh? ->
           # Our cached record may be stale, or the tenant damaged its own account. Re-read and decide.
           execute(instance, db, context, request, repaired?, true)

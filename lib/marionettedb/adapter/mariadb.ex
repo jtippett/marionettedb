@@ -500,7 +500,8 @@ defmodule MarionetteDB.Adapter.MariaDB do
   each autocommitted; trusted internal use), `:transaction` (all statements in
   one transaction), `{:keyed, request}` (a transaction under a retry key) or
   `{:keyed_ddl, request}` (one schema statement under a retry key, best
-  effort). `request` holds the key, a fingerprint of the request, the
+  effort) or `{:keyed_lookup, request}` (only look the key up, answering
+  `{:ok, :not_recorded}` if it is not there). `request` holds the key, a fingerprint of the request, the
   retention in seconds and a function that seals the results for storage.
   `on_connected` receives the server connection id as soon as login succeeds,
   before any statement is sent, so the caller can cancel.
@@ -516,7 +517,7 @@ defmodule MarionetteDB.Adapter.MariaDB do
           String.t(),
           :read | :write,
           String.t(),
-          :single | :batch | :transaction | {:keyed | :keyed_ddl, map()},
+          :single | :batch | :transaction | {:keyed | :keyed_ddl | :keyed_lookup, map()},
           [{String.t(), [term()]}],
           map(),
           (non_neg_integer() -> any())
@@ -535,6 +536,7 @@ defmodule MarionetteDB.Adapter.MariaDB do
             :transaction -> transaction(conn, statements, limits, nil)
             {:keyed, request} -> transaction(conn, statements, limits, request)
             {:keyed_ddl, request} -> keyed_ddl(conn, statements, limits, request)
+            {:keyed_lookup, request} -> keyed_lookup(conn, request, limits)
             _ -> each(conn, statements, limits, 0, [])
           end
         after
@@ -601,6 +603,16 @@ defmodule MarionetteDB.Adapter.MariaDB do
 
       found ->
         found
+    end
+  end
+
+  # Only looks the key up, for a request the gateway would otherwise refuse
+  # (a database over its quota): a recorded key is answered, nothing runs.
+  defp keyed_lookup(conn, request, limits) do
+    case lookup(conn, request, limits) do
+      :none -> {:ok, :not_recorded}
+      {:error, failure} -> {:error, %{failure | phase: :lookup}}
+      found -> found
     end
   end
 

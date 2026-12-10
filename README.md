@@ -79,7 +79,7 @@ Every call returns `{:ok, value}` or `{:error, %MarionetteDB.Error{category: ...
 - **Statement filter.** A lexical filter that blocks what grants cannot (`SET`, `XA`, `DATA DIRECTORY`, user locks, executable comments). It is fuzzed against the real server in the test suite.
 - **Bounded execution.** One short-lived connection per request, prepared statements only, a deadline with server-side cancellation, and results read through a cursor up to a row and byte limit.
 - **Honest outcomes.** A write whose response is lost returns `:outcome_unknown` and is never replayed.
-- **Retry keys.** With `retry_key:` a write or transaction stores its key and result in the tenant's database in the same transaction, so repeating the call with the same key answers the first result instead of running again. This settles `:outcome_unknown`. See `MarionetteDB.transaction/4`.
+- **Retry keys.** With `retry_key:` a write or transaction stores its key and result in the tenant's database in the same transaction, so repeating the call with the same key answers the first result instead of running again. This settles `:outcome_unknown`. A recorded key is answered even if the database has gone over its quota since; only a new key is refused for size. See `MarionetteDB.transaction/4`.
 - **Derived credentials.** Tenant passwords are computed from a master key and never stored, a different one for each account. One database's passwords, or the master key itself, can be rotated while everything stays in use.
 - **Self-repair.** A tenant that drops its own database or changes its own password is restored on the next request.
 - **Registry.** A behaviour with an Ecto implementation and an in-memory one for tests.

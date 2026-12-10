@@ -30,7 +30,7 @@ defmodule MarionetteDB.Executor do
   @spec run(
           Instance.t(),
           MarionetteDB.Registry.Record.t(),
-          :single | :batch | :transaction | {:keyed | :keyed_ddl, map()},
+          :single | :batch | :transaction | {:keyed | :keyed_ddl | :keyed_lookup, map()},
           [{String.t(), [term()]}],
           kind(),
           map()
@@ -321,7 +321,7 @@ defmodule MarionetteDB.Executor do
     Error.new(:unavailable, "the connection was lost before the change was made; it was not applied")
   end
 
-  defp classify(failure, {keyed, _request}, kind, name) when keyed in [:keyed, :keyed_ddl],
+  defp classify(failure, {keyed, _request}, kind, name) when keyed in [:keyed, :keyed_ddl, :keyed_lookup],
     do: classify(failure, if(keyed == :keyed, do: :transaction, else: :single), kind, name)
 
   defp classify(%{error: {:bad_param, index}}, mode, _kind, _name) do
