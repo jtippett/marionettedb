@@ -8,7 +8,8 @@ defmodule MarionetteDB.Admin.Context do
 
     * `:inventory` - list databases; see owner, state, size and activity
     * `:read_content` - describe schemas and run read-only SQL against tenant data
-    * `:operate` - suspend, resume, export, delete, restore and reconcile
+    * `:operate` - suspend, resume, export, delete, purge, restore, set limits, reconcile
+      and rotate credentials
 
   `principal` identifies the person or service for the audit log.
   """

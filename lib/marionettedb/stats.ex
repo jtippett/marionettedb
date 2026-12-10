@@ -39,8 +39,12 @@ defmodule MarionetteDB.Stats do
     end
   end
 
-  @doc "Which soft limits a measurement exceeds."
+  @doc """
+  Which soft limits a measurement exceeds. A record's own limits, when it has
+  them, take the place of the policy's.
+  """
   def over(policy, %{table_count: tables, size_bytes: bytes} = stats) do
+    policy = MarionetteDB.Policy.for_database(policy, stats)
     allocated = Map.get(stats, :allocated_bytes)
     allocated_limit = allocated_limit(policy)
 
@@ -57,7 +61,7 @@ defmodule MarionetteDB.Stats do
   def allocated_limit(_), do: nil
 
   defp check_quota(instance, record, stats) do
-    case over(instance.policy, stats) do
+    case over(instance.policy, Map.merge(record, stats)) do
       [] ->
         :ok
 

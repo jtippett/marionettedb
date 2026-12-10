@@ -11,12 +11,17 @@ defmodule MarionetteDB.Executor do
   #   * a read lost its connection                          -> :timeout / :unavailable
   #   * a write, DDL or COMMIT lost its response            -> :outcome_unknown
   #
-  # Nothing is ever replayed.
+  # Nothing is ever replayed. A call under a retry key that finds its key
+  # already used is answered from the stored result instead (:replay).
 
   alias MarionetteDB.{Admission, Error, Instance}
 
   @type kind :: :read | :write | :ddl
-  @type outcome :: {:ok, [MarionetteDB.Result.t()]} | {:error, Error.t()} | {:login_refused, integer()}
+  @type outcome ::
+          {:ok, [MarionetteDB.Result.t()]}
+          | {:replay, binary(), binary() | nil}
+          | {:error, Error.t()}
+          | {:login_refused, integer()}
 
   @busy_codes [1040, 1203, 1226]
   @login_codes [1044, 1045, 1049, 4151]
@@ -25,7 +30,7 @@ defmodule MarionetteDB.Executor do
   @spec run(
           Instance.t(),
           MarionetteDB.Registry.Record.t(),
-          :single | :batch | :transaction,
+          :single | :batch | :transaction | {:keyed | :keyed_ddl, map()},
           [{String.t(), [term()]}],
           kind(),
           map()
@@ -36,7 +41,7 @@ defmodule MarionetteDB.Executor do
   end
 
   defp attempt(instance, record, mode, statements, kind, limits, busy_until) do
-    case Instance.secret(instance, record) do
+    case Instance.secret(instance, record, Map.get(limits, :access, :write)) do
       {:ok, secret} ->
         attempt(instance, record, secret, mode, statements, kind, limits, busy_until)
 
@@ -57,7 +62,16 @@ defmodule MarionetteDB.Executor do
         case Admission.acquire(instance.admission) do
           :ok ->
             try do
-              instance.adapter.execute(instance.host, name, secret, mode, statements, limits, on_connected)
+              instance.adapter.execute(
+                instance.host,
+                name,
+                Map.get(limits, :access, :write),
+                secret,
+                mode,
+                statements,
+                limits,
+                on_connected
+              )
             after
               Admission.release(instance.admission)
             end
@@ -85,6 +99,9 @@ defmodule MarionetteDB.Executor do
 
       {:ok, results} ->
         {:ok, results}
+
+      {:replay, _hash, _stored} = replay ->
+        replay
 
       {:deadline, error} ->
         {:error, error}
@@ -285,6 +302,28 @@ defmodule MarionetteDB.Executor do
     )
   end
 
+  defp classify(%{error: {:retry_result_too_large, max}}, _mode, _kind, _name) do
+    Error.new(
+      :quota_exceeded,
+      "the result is larger than the #{max} bytes a retry key can keep, so the transaction was rolled back; " <>
+        "run it without a retry key, or return fewer rows"
+    )
+  end
+
+  defp classify(%{phase: :replay}, _mode, _kind, _name) do
+    Error.new(
+      :unavailable,
+      "this retry key was already used, but its stored result could not be read; retry with the same key"
+    )
+  end
+
+  defp classify(%{phase: :retry_key, error: error}, _mode, _kind, _name) when elem(error, 0) == :network do
+    Error.new(:unavailable, "the connection was lost before the change was made; it was not applied")
+  end
+
+  defp classify(failure, {keyed, _request}, kind, name) when keyed in [:keyed, :keyed_ddl],
+    do: classify(failure, if(keyed == :keyed, do: :transaction, else: :single), kind, name)
+
   defp classify(%{error: {:bad_param, index}}, mode, _kind, _name) do
     Error.new(
       :invalid_sql,
@@ -360,9 +399,11 @@ defmodule MarionetteDB.Executor do
   def sanitize(message, nil), do: message
 
   def sanitize(message, name) do
+    quoted = Regex.escape(name)
+
     message
-    |> String.replace(~r/'#{name}'@'[^']*'/, "the current account")
-    |> String.replace(~r/`#{name}`\./, "")
+    |> String.replace(~r/'#{quoted}(?:_ro)?'@'[^']*'/, "the current account")
+    |> String.replace(~r/`#{quoted}`\./, "")
     |> String.replace(name, "this database")
   end
 

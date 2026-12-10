@@ -9,13 +9,18 @@ defmodule MarionetteDB.Reconciler do
   |---|---|---|
   | `:stalled_provisioning` | A creation was interrupted | Finished |
   | `:stalled_purge` | A purge was interrupted | Finished |
-  | `:missing_database`, `:missing_account` | The registry has a record, the host has no object | Re-created (empty) |
-  | `:account_drift` | Grants or account options differ from what was provisioned | Reset |
+  | `:missing_database`, `:missing_account`, `:missing_read_account` | The registry has a record, the host has no object | Re-created (empty) |
+  | `:account_drift`, `:read_account_drift` | Grants or account options (including the connection limit) differ from what was provisioned | Reset |
   | `:charset_drift` | The database's default character set was changed | Reset |
-  | `:lock_mismatch` | Account lock disagrees with the record's state | Locked or unlocked |
+  | `:lock_mismatch` | An account's lock disagrees with the record's state | Locked or unlocked |
   | `:undeleted` | Objects remain for a record already marked deleted | Dropped |
-  | `:orphan_database`, `:orphan_account` | A `vdb…` object with no record at all | Reported only |
+  | `:orphan_database`, `:orphan_account`, `:orphan_read_account` | An object named with this instance's prefix and no record at all | Reported only |
   | `:prepared_xa` | A prepared XA transaction, which should never exist | Rolled back |
+
+  `:account_*` findings are about a database's read-write account, and
+  `:read_account_*` about its read-only one. Only names this instance's
+  `:name_prefix` could have made are looked at, so instances with different
+  prefixes can share a server without reporting each other's databases.
 
   Orphans are never adopted or dropped automatically. A finding's `:action` is
   `:repaired`, `:reported` or `:failed`.
@@ -110,29 +115,18 @@ defmodule MarionetteDB.Reconciler do
   defp check(instance, %Record{} = record, inventory, started, _stall_ms) do
     database = Map.get(inventory.databases, record.physical_name)
     account = Map.get(inventory.accounts, record.physical_name)
+    read_account = Map.get(inventory.read_accounts, record.physical_name)
     should_lock = record.state != :ready
+    options = Instance.account_options(instance, record)
 
     problems =
-      cond do
-        # Created after the snapshot was taken: nothing can be said about it yet.
-        DateTime.compare(record.created_at, started) == :gt ->
-          []
-
-        database == nil and account == nil ->
-          [:missing_database, :missing_account]
-
-        database == nil ->
-          [:missing_database]
-
-        account == nil ->
-          [:missing_account]
-
-        true ->
-          if(database.conforming, do: [], else: [:charset_drift]) ++
-            if(account.conforming, do: [], else: [:account_drift])
-      end
+      if(database == nil, do: [:missing_database], else: []) ++
+        if(database != nil and not database.conforming, do: [:charset_drift], else: []) ++
+        account_problems(account, options.write_connections, :missing_account, :account_drift) ++
+        account_problems(read_account, options.read_connections, :missing_read_account, :read_account_drift)
 
     cond do
+      # Created after the snapshot was taken: nothing can be said about it yet.
       DateTime.compare(record.created_at, started) == :gt ->
         []
 
@@ -140,7 +134,7 @@ defmodule MarionetteDB.Reconciler do
         outcome = act(instance, record, &Provisioner.repair(instance, &1))
         Enum.map(problems, &finding(&1, record, outcome))
 
-      account != nil and account.locked != should_lock ->
+      account.locked != should_lock or read_account.locked != should_lock ->
         # enforce/2 reads the record again after acting, so a suspension that
         # lands meanwhile is not undone.
         [finding(:lock_mismatch, record, act(instance, record, &Lifecycle.enforce(instance, &1.id)))]
@@ -148,6 +142,12 @@ defmodule MarionetteDB.Reconciler do
       true ->
         []
     end
+  end
+
+  defp account_problems(nil, _connections, missing, _drift), do: [missing]
+
+  defp account_problems(account, connections, _missing, drift) do
+    if account.conforming and account.connections == connections, do: [], else: [drift]
   end
 
   # Acts only if the record has not changed since it was listed. If it has,
@@ -163,7 +163,7 @@ defmodule MarionetteDB.Reconciler do
 
   defp unknown(instance, inventory, known) do
     names =
-      (Map.keys(inventory.databases) ++ Map.keys(inventory.accounts))
+      (Map.keys(inventory.databases) ++ Map.keys(inventory.accounts) ++ Map.keys(inventory.read_accounts))
       |> Enum.uniq()
       |> Enum.reject(&MapSet.member?(known, &1))
 
@@ -177,7 +177,11 @@ defmodule MarionetteDB.Reconciler do
           []
 
         {[], _} ->
-          for {kind, map} <- [orphan_database: inventory.databases, orphan_account: inventory.accounts],
+          for {kind, map} <- [
+                orphan_database: inventory.databases,
+                orphan_account: inventory.accounts,
+                orphan_read_account: inventory.read_accounts
+              ],
               Map.has_key?(map, name) do
             %{kind: kind, database_id: nil, physical_name: name, action: :reported}
           end

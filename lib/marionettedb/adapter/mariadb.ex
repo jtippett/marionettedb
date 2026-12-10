@@ -1,15 +1,21 @@
 defmodule MarionetteDB.Adapter.MariaDB do
   @moduledoc """
-  MariaDB storage: one database and one restricted account per logical
-  database. Every statement built here interpolates only validated physical
-  names, derived secrets and integers; tenant SQL never passes through
-  `command/2`.
+  MariaDB storage: one database and two restricted accounts per logical
+  database, one read-write and one read-only. Every statement built here
+  interpolates only validated physical names, derived secrets and integers;
+  tenant SQL never passes through `command/2`.
+
+  A read-only transaction is not a wall: inside `START TRANSACTION READ ONLY`
+  the server refuses INSERT, UPDATE and DELETE (1792) but still runs CREATE,
+  ALTER, TRUNCATE and DROP. An account granted only `SELECT` is refused all of
+  them (1142), so reads use such an account.
   """
 
   alias MarionetteDB.Adapter.MariaDB.Conn
-  alias MarionetteDB.{Credentials, Host}
+  alias MarionetteDB.{Credentials, Host, RetryKey}
 
   @grants "SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX"
+  @read_grants "SELECT"
   @charset "utf8mb4"
   @collation "utf8mb4_uca1400_ai_ci"
 
@@ -23,7 +29,8 @@ defmodule MarionetteDB.Adapter.MariaDB do
   def check_host(%Host{} = host) do
     with_service(host, :provisioner, fn conn ->
       vars = ~w(version enforce_storage_engine local_infile max_allowed_packet sql_mode
-                innodb_flush_log_at_trx_commit max_tmp_total_space_usage character_set_server)
+                innodb_flush_log_at_trx_commit max_tmp_total_space_usage character_set_server
+                innodb_force_primary_key)
 
       {:ok, %{rows: rows}} =
         Conn.command(
@@ -46,7 +53,9 @@ defmodule MarionetteDB.Adapter.MariaDB do
            "sql_mode must not include ANSI_QUOTES or NO_BACKSLASH_ESCAPES"},
           {v["innodb_flush_log_at_trx_commit"] != "1", "innodb_flush_log_at_trx_commit must be 1"},
           {to_int(v["max_tmp_total_space_usage"]) == 0, "max_tmp_total_space_usage must be set"},
-          {v["character_set_server"] != @charset, "character_set_server must be #{@charset}"}
+          {v["character_set_server"] != @charset, "character_set_server must be #{@charset}"},
+          {host.require_primary_keys and v["innodb_force_primary_key"] != "ON",
+           "innodb_force_primary_key must be ON, because this host is configured with require_primary_keys: true"}
         ]
         |> Enum.filter(&elem(&1, 0))
         |> Enum.map(&elem(&1, 1))
@@ -105,37 +114,86 @@ defmodule MarionetteDB.Adapter.MariaDB do
   # ---- lifecycle ---------------------------------------------------------
 
   @doc """
-  Creates the database, the account and its grants. Safe to repeat: the name is
-  random and reserved in the registry first, and the derived secret is the same
+  Creates the database, its two accounts and their grants. Safe to repeat: the
+  name is reserved in the registry first, and the derived secrets are the same
   on every attempt.
+
+  `options` gives `:statement_seconds`, `:write_connections` and
+  `:read_connections`. With `locked?` both accounts are created locked.
   """
-  @spec provision(Host.t(), String.t(), String.t(), pos_integer(), boolean()) :: :ok | {:error, Conn.error()}
-  def provision(%Host{} = host, name, secret, statement_seconds, locked? \\ false)
-      when is_integer(statement_seconds) and is_boolean(locked?) do
-    check_identity!(name, secret)
+  @spec provision(Host.t(), String.t(), %{write: String.t(), read: String.t()}, map(), boolean()) ::
+          :ok | {:error, Conn.error()}
+  def provision(%Host{} = host, name, %{write: write, read: read}, options, locked? \\ false)
+      when is_boolean(locked?) do
+    check_identity!(host, name, write)
+    check_identity!(host, name, read)
+    lock = if locked?, do: " ACCOUNT LOCK", else: ""
 
     with_service(host, :provisioner, fn conn ->
       run_all(conn, [
         "CREATE DATABASE IF NOT EXISTS `#{name}` CHARACTER SET #{@charset} COLLATE #{@collation}",
         "ALTER DATABASE `#{name}` CHARACTER SET #{@charset} COLLATE #{@collation}",
-        "CREATE OR REPLACE USER #{account(host, name)} IDENTIFIED BY '#{secret}' REQUIRE SSL " <>
-          "WITH MAX_USER_CONNECTIONS 1 MAX_STATEMENT_TIME #{statement_seconds}" <>
-          if(locked?, do: " ACCOUNT LOCK", else: ""),
-        "GRANT #{@grants} ON `#{name}`.* TO #{account(host, name)}"
+        "CREATE OR REPLACE USER #{account(host, name, :write)} IDENTIFIED BY '#{write}' REQUIRE SSL " <>
+          account_limits(options, :write) <> lock,
+        "GRANT #{@grants} ON `#{name}`.* TO #{account(host, name, :write)}",
+        "CREATE OR REPLACE USER #{account(host, name, :read)} IDENTIFIED BY '#{read}' REQUIRE SSL " <>
+          account_limits(options, :read) <> lock,
+        "GRANT #{@read_grants} ON `#{name}`.* TO #{account(host, name, :read)}"
       ])
     end)
   end
 
-  @doc "Confirms the tenant account can log in and holds exactly the intended grants."
-  @spec verify(Host.t(), String.t(), String.t()) :: :ok | {:error, Conn.error() | {:grants, [String.t()]}}
-  def verify(%Host{} = host, name, secret) do
-    check_identity!(name, secret)
+  defp account_limits(%{statement_seconds: seconds} = options, access)
+       when is_integer(seconds) and seconds > 0 do
+    connections = connections(options, access)
+    "WITH MAX_USER_CONNECTIONS #{connections} MAX_STATEMENT_TIME #{seconds}"
+  end
 
-    with {:ok, conn} <- Conn.connect(host, name, secret, name) do
+  # Zero would mean "no limit" to the server, so it is never sent.
+  defp connections(options, :write), do: positive!(Map.fetch!(options, :write_connections))
+  defp connections(options, :read), do: positive!(Map.fetch!(options, :read_connections))
+
+  defp positive!(n) when is_integer(n) and n > 0, do: n
+
+  @doc """
+  Sets how many connections each of a database's accounts may hold. Sessions
+  already open are not affected.
+  """
+  @spec set_connections(Host.t(), String.t(), map()) :: :ok | {:error, Conn.error()}
+  def set_connections(%Host{} = host, name, options) do
+    check_name!(host, name)
+
+    with_service(host, :provisioner, fn conn ->
+      run_all(conn, [
+        "ALTER USER #{account(host, name, :write)} WITH MAX_USER_CONNECTIONS #{connections(options, :write)}",
+        "ALTER USER IF EXISTS #{account(host, name, :read)} " <>
+          "WITH MAX_USER_CONNECTIONS #{connections(options, :read)}"
+      ])
+    end)
+  end
+
+  @doc "Confirms both tenant accounts can log in and hold exactly the intended grants."
+  @spec verify(Host.t(), String.t(), %{write: String.t(), read: String.t()}) ::
+          :ok | {:error, Conn.error() | {:grants, [String.t()]}}
+  def verify(%Host{} = host, name, %{write: write, read: read}) do
+    with :ok <-
+           verify(
+             host,
+             name,
+             :write,
+             write,
+             "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER ON `#{name}`.* TO"
+           ),
+         do: verify(host, name, :read, read, "GRANT SELECT ON `#{name}`.* TO")
+  end
+
+  defp verify(host, name, access, secret, expected) do
+    check_identity!(host, name, secret)
+
+    with {:ok, conn} <- Conn.connect(host, Credentials.account_name(name, access), secret, name) do
       try do
         with {:ok, %{rows: rows}} <- Conn.command(conn, "SHOW GRANTS") do
           grants = Enum.map(rows, fn [g] -> g end)
-          expected = "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER ON `#{name}`.* TO"
 
           ok? =
             length(grants) == 2 and Enum.any?(grants, &String.starts_with?(&1, "GRANT USAGE ON *.* TO")) and
@@ -154,62 +212,98 @@ defmodule MarionetteDB.Adapter.MariaDB do
     do: String.replace(grant, ~r/IDENTIFIED BY PASSWORD '[^']*'/, "IDENTIFIED BY PASSWORD '<redacted>'")
 
   @doc """
-  Replaces the account's password and nothing else: its lock, limits and grants
-  stay as they are. Sessions already open are ended, so the old password stops
-  being of use at once.
+  Replaces both accounts' passwords and nothing else: their locks, limits and
+  grants stay as they are. Sessions already open are ended, so the old
+  passwords stop being of use at once.
   """
-  @spec set_password(Host.t(), String.t(), String.t()) :: :ok | {:error, Conn.error()}
-  def set_password(%Host{} = host, name, secret) do
-    check_identity!(name, secret)
+  @spec set_password(Host.t(), String.t(), %{write: String.t(), read: String.t()}) ::
+          :ok | {:error, Conn.error()}
+  def set_password(%Host{} = host, name, %{write: write, read: read}) do
+    check_identity!(host, name, write)
+    check_identity!(host, name, read)
 
     with_service(host, :provisioner, fn conn ->
-      with :ok <- run_all(conn, ["ALTER USER #{account(host, name)} IDENTIFIED BY '#{secret}'"]) do
-        _ = Conn.command(conn, "KILL USER '#{name}'")
+      with :ok <-
+             run_all(conn, [
+               "ALTER USER #{account(host, name, :write)} IDENTIFIED BY '#{write}'",
+               # A database made before read-only accounts existed has none yet.
+               # The next read, or the reconciler, creates it.
+               "ALTER USER IF EXISTS #{account(host, name, :read)} IDENTIFIED BY '#{read}'"
+             ]) do
+        kill(conn, name)
         :ok
       end
     end)
   end
 
-  @doc "Refuses new logins and ends every open session of the account. Takes effect for all gateway nodes."
+  @doc """
+  Refuses new logins to both accounts and ends every open session. Takes effect
+  for all gateway nodes.
+  """
   @spec lock(Host.t(), String.t()) :: :ok | {:error, Conn.error()}
   def lock(%Host{} = host, name) do
-    check_name!(name)
+    check_name!(host, name)
 
     with_service(
       host,
       :provisioner,
-      &run_all(&1, ["ALTER USER #{account(host, name)} ACCOUNT LOCK", "KILL USER '#{name}'"])
+      &run_all(&1, [
+        "ALTER USER #{account(host, name, :write)} ACCOUNT LOCK",
+        "ALTER USER IF EXISTS #{account(host, name, :read)} ACCOUNT LOCK",
+        "KILL USER '#{name}'",
+        "KILL USER '#{Credentials.account_name(name, :read)}'"
+      ])
     )
   end
 
   @spec unlock(Host.t(), String.t()) :: :ok | {:error, Conn.error()}
   def unlock(%Host{} = host, name) do
-    check_name!(name)
-    with_service(host, :provisioner, &run_all(&1, ["ALTER USER #{account(host, name)} ACCOUNT UNLOCK"]))
+    check_name!(host, name)
+
+    with_service(
+      host,
+      :provisioner,
+      &run_all(&1, [
+        "ALTER USER #{account(host, name, :write)} ACCOUNT UNLOCK",
+        "ALTER USER IF EXISTS #{account(host, name, :read)} ACCOUNT UNLOCK"
+      ])
+    )
   end
 
   @spec drop(Host.t(), String.t()) :: :ok | {:error, Conn.error()}
   def drop(%Host{} = host, name) do
-    check_name!(name)
+    check_name!(host, name)
 
     with_service(host, :provisioner, fn conn ->
       # A locked account's sessions are already gone; kill again in case of a retry after unlock.
-      _ = Conn.command(conn, "KILL USER '#{name}'")
-      run_all(conn, ["DROP DATABASE IF EXISTS `#{name}`", "DROP USER IF EXISTS #{account(host, name)}"])
+      kill(conn, name)
+
+      run_all(conn, [
+        "DROP DATABASE IF EXISTS `#{name}`",
+        "DROP USER IF EXISTS #{account(host, name, :write)}",
+        "DROP USER IF EXISTS #{account(host, name, :read)}"
+      ])
     end)
   end
 
-  @doc "Whether the database and the account still exist on the host."
+  defp kill(conn, name) do
+    _ = Conn.command(conn, "KILL USER '#{name}'")
+    _ = Conn.command(conn, "KILL USER '#{Credentials.account_name(name, :read)}'")
+  end
+
+  @doc "Whether the database and each of its accounts still exist on the host."
   @spec exists(Host.t(), String.t()) ::
-          {:ok, %{database: boolean(), account: boolean()}} | {:error, Conn.error()}
+          {:ok, %{database: boolean(), account: boolean(), read_account: boolean()}} | {:error, Conn.error()}
   def exists(%Host{} = host, name) do
-    check_name!(name)
+    check_name!(host, name)
+    reader = Credentials.account_name(name, :read)
 
     with_service(host, :provisioner, fn conn ->
       with {:ok, %{rows: dbs}} <- Conn.command(conn, "SHOW DATABASES LIKE '#{name}'"),
            {:ok, %{rows: users}} <-
-             Conn.command(conn, "SELECT 1 FROM mysql.global_priv WHERE User = '#{name}'") do
-        {:ok, %{database: dbs != [], account: users != []}}
+             Conn.command(conn, "SELECT User FROM mysql.global_priv WHERE User IN ('#{name}', '#{reader}')") do
+        users = List.flatten(users)
+        {:ok, %{database: dbs != [], account: name in users, read_account: reader in users}}
       end
     end)
   end
@@ -218,39 +312,46 @@ defmodule MarionetteDB.Adapter.MariaDB do
                         References_priv Index_priv Alter_priv Create_tmp_table_priv Lock_tables_priv
                         Create_view_priv Show_view_priv Create_routine_priv Alter_routine_priv Execute_priv
                         Event_priv Trigger_priv Delete_history_priv Show_create_routine_priv)
-  @expected_privileges "YYYYYYNNYYNNNNNNNNNNN"
+  @expected_privileges %{write: "YYYYYYNNYYNNNNNNNNNNN", read: "YNNNNNNNNNNNNNNNNNNNN"}
 
   @doc """
-  Everything on the host that looks like a MarionetteDB object, for the reconciler:
+  Everything on the host that looks like an object of this instance (its name
+  prefix), for the reconciler:
 
     * `:databases` - `%{name => %{conforming: boolean}}` (character set and collation as pinned)
-    * `:accounts` - `%{name => %{locked: boolean, conforming: boolean}}` (grants and account options as provisioned)
+    * `:accounts`, `:read_accounts` - the read-write and read-only accounts, keyed by database name:
+      `%{name => %{locked: boolean, conforming: boolean, connections: integer}}`. `conforming`
+      covers grants, TLS and global privileges; `connections` is the account's connection
+      limit, which the reconciler compares with the record.
     * `:prepared_xa` - identifiers of prepared XA transactions, ready to pass to `rollback_xa/2`
   """
   @spec inventory(Host.t()) :: {:ok, map()} | {:error, Conn.error()}
   def inventory(%Host{} = host) do
+    # The prefix is a validated lowercase letter and digits, so it holds no LIKE wildcard.
+    like = "LIKE '#{host.name_prefix}%'"
+
     with_service(host, :provisioner, fn conn ->
       with {:ok, %{rows: schemata}} <-
              Conn.command(
                conn,
                "SELECT schema_name, default_character_set_name, default_collation_name " <>
-                 "FROM information_schema.schemata WHERE schema_name LIKE 'vdb%'"
+                 "FROM information_schema.schemata WHERE schema_name #{like}"
              ),
            {:ok, %{rows: users}} <-
              Conn.command(
                conn,
                "SELECT User, Host, JSON_VALUE(Priv, '$.account_locked'), JSON_VALUE(Priv, '$.access'), " <>
                  "JSON_VALUE(Priv, '$.max_user_connections'), JSON_VALUE(Priv, '$.ssl_type') " <>
-                 "FROM mysql.global_priv WHERE User LIKE 'vdb%'"
+                 "FROM mysql.global_priv WHERE User #{like}"
              ),
            {:ok, %{rows: grants}} <-
              Conn.command(
                conn,
-               "SELECT User, Host, Db, CONCAT(#{Enum.join(@privilege_columns, ", ")}) FROM mysql.db WHERE User LIKE 'vdb%'"
+               "SELECT User, Host, Db, CONCAT(#{Enum.join(@privilege_columns, ", ")}) FROM mysql.db WHERE User #{like}"
              ),
            {:ok, %{rows: xa}} <- Conn.command(conn, "XA RECOVER FORMAT='SQL'") do
         databases =
-          for [name, charset, collation] <- schemata, Credentials.valid_physical_name?(name), into: %{} do
+          for [name, charset, collation] <- schemata, valid_name?(host, name), into: %{} do
             {name, %{conforming: charset == @charset and collation == @collation}}
           end
 
@@ -258,31 +359,62 @@ defmodule MarionetteDB.Adapter.MariaDB do
 
         accounts =
           users
-          |> Enum.filter(fn [name | _] -> Credentials.valid_physical_name?(name) end)
-          |> Enum.group_by(&hd/1)
-          |> Map.new(fn {name, rows} ->
-            conforming =
-              case {rows, Map.get(grants_by_user, name, [])} do
-                {[[_, account_host, _, access, connections, ssl]], [[_, grant_host, db, privileges]]} ->
-                  account_host == host.account_host and grant_host == host.account_host and db == name and
-                    privileges == @expected_privileges and to_string(access) == "0" and
-                    to_string(connections) == "1" and to_string(ssl) == "1"
-
-                _ ->
-                  false
-              end
-
-            {name,
-             %{
-               locked: Enum.any?(rows, fn [_, _, locked | _] -> locked in ["true", "1", 1, true] end),
-               conforming: conforming
-             }}
+          |> Enum.flat_map(fn [user | _] = row ->
+            case owner(host, user) do
+              nil -> []
+              owner -> [{owner, row}]
+            end
+          end)
+          |> Enum.group_by(fn {owner, _} -> owner end, fn {_, row} -> row end)
+          |> Enum.map(fn {{name, access}, rows} ->
+            {access, name, account_state(host, name, access, rows, Map.get(grants_by_user, hd(hd(rows)), []))}
           end)
 
-        {:ok, %{databases: databases, accounts: accounts, prepared_xa: Enum.map(xa, &List.last/1)}}
+        {:ok,
+         %{
+           databases: databases,
+           accounts: for({:write, name, state} <- accounts, into: %{}, do: {name, state}),
+           read_accounts: for({:read, name, state} <- accounts, into: %{}, do: {name, state}),
+           prepared_xa: Enum.map(xa, &List.last/1)
+         }}
       end
     end)
   end
+
+  # The database an account belongs to, and which of its two accounts it is.
+  defp owner(host, user) do
+    base = String.replace_suffix(user, "_ro", "")
+
+    cond do
+      not valid_name?(host, base) -> nil
+      user == base -> {base, :write}
+      user == Credentials.account_name(base, :read) -> {base, :read}
+      true -> nil
+    end
+  end
+
+  defp account_state(host, name, access, rows, grants) do
+    {conforming, connections} =
+      case {rows, grants} do
+        {[[_, account_host, _, access_bits, connections, ssl]], [[_, grant_host, db, privileges]]} ->
+          {account_host == host.account_host and grant_host == host.account_host and db == name and
+             privileges == @expected_privileges[access] and to_string(access_bits) == "0" and
+             to_string(ssl) == "1", to_integer(connections)}
+
+        _ ->
+          {false, nil}
+      end
+
+    %{
+      locked: Enum.any?(rows, fn [_, _, locked | _] -> locked in ["true", "1", 1, true] end),
+      conforming: conforming,
+      connections: connections
+    }
+  end
+
+  defp to_integer(n) when is_integer(n), do: n
+  defp to_integer(s) when is_binary(s), do: String.to_integer(s)
+  defp to_integer(_), do: nil
 
   @doc "Rolls back a prepared XA transaction found by `inventory/1`."
   @spec rollback_xa(Host.t(), String.t()) :: :ok | {:error, Conn.error()}
@@ -307,7 +439,7 @@ defmodule MarionetteDB.Adapter.MariaDB do
            }}
           | {:error, Conn.error()}
   def stats(%Host{} = host, names) when is_list(names) do
-    Enum.each(names, &check_name!/1)
+    Enum.each(names, &check_name!(host, &1))
 
     # One scoped query per database. A single query over the whole host takes minutes at scale.
     with_service(host, reader_or_provisioner(host), fn conn ->
@@ -316,8 +448,10 @@ defmodule MarionetteDB.Adapter.MariaDB do
         # within seconds. Allocated: roughly the files on disk, which only shrink on
         # TRUNCATE, DROP or a table rebuild. Both come from statistics that can lag by
         # tens of seconds after a bulk change.
+        # The retry-key table counts towards size, not towards the table limit.
         sql =
-          "SELECT COUNT(*), COALESCE(SUM(GREATEST(CAST(data_length + index_length AS SIGNED) - " <>
+          "SELECT COUNT(NULLIF(table_name, '#{RetryKey.table()}')), " <>
+            "COALESCE(SUM(GREATEST(CAST(data_length + index_length AS SIGNED) - " <>
             "CAST(data_free AS SIGNED), 0)), 0), COALESCE(SUM(data_length + index_length + data_free), 0) " <>
             "FROM information_schema.tables WHERE table_schema = '#{name}'"
 
@@ -361,10 +495,17 @@ defmodule MarionetteDB.Adapter.MariaDB do
   @doc """
   Opens one connection as the tenant, runs the statements, closes it.
 
+  `access` picks the account: `:write` (read-write) or `:read` (read-only).
   `mode` is `:single` (one statement, autocommit), `:batch` (several statements,
-  each autocommitted; trusted internal use) or `:transaction` (all statements in
-  one transaction). `on_connected` receives the server connection id as soon as
-  login succeeds, before any statement is sent, so the caller can cancel.
+  each autocommitted; trusted internal use), `:transaction` (all statements in
+  one transaction), `{:keyed, request}` (a transaction under a retry key) or
+  `{:keyed_ddl, request}` (one schema statement under a retry key, best
+  effort). `request` comes from `MarionetteDB.RetryKey.request/5`.
+  `on_connected` receives the server connection id as soon as login succeeds,
+  before any statement is sent, so the caller can cancel.
+
+  A keyed call whose key was already used returns `{:replay, hash, stored}`,
+  the fingerprint and sealed result the first call stored.
 
   On failure the `:phase` says how far execution got, which is what decides
   whether the outcome is known.
@@ -372,23 +513,27 @@ defmodule MarionetteDB.Adapter.MariaDB do
   @spec execute(
           Host.t(),
           String.t(),
+          :read | :write,
           String.t(),
-          :single | :batch | :transaction,
+          :single | :batch | :transaction | {:keyed | :keyed_ddl, map()},
           [{String.t(), [term()]}],
           map(),
           (non_neg_integer() -> any())
         ) ::
-          {:ok, [MarionetteDB.Result.t()]} | {:error, failure()}
-  def execute(%Host{} = host, name, secret, mode, statements, limits, on_connected) do
-    check_identity!(name, secret)
+          {:ok, [MarionetteDB.Result.t()]} | {:replay, binary(), binary() | nil} | {:error, failure()}
+  def execute(%Host{} = host, name, access, secret, mode, statements, limits, on_connected)
+      when access in [:read, :write] do
+    check_identity!(host, name, secret)
 
-    case Conn.connect(host, name, secret, name) do
+    case Conn.connect(host, Credentials.account_name(name, access), secret, name) do
       {:ok, conn} ->
         on_connected.(Conn.connection_id(conn))
 
         try do
           case mode do
-            :transaction -> transaction(conn, statements, limits)
+            :transaction -> transaction(conn, statements, limits, nil)
+            {:keyed, request} -> transaction(conn, statements, limits, request)
+            {:keyed_ddl, request} -> keyed_ddl(conn, statements, limits, request)
             _ -> each(conn, statements, limits, 0, [])
           end
         after
@@ -409,9 +554,16 @@ defmodule MarionetteDB.Adapter.MariaDB do
     end
   end
 
-  defp transaction(conn, statements, limits) do
+  # With a retry key the key is inserted first, so a second call with the same
+  # key waits on the first one's row lock and then fails with 1062 if it
+  # committed. The result is stored just before COMMIT.
+  defp transaction(conn, statements, limits, request) do
+    prune(conn, request, limits)
+
     with {:begin, {:ok, _}} <- {:begin, Conn.command(conn, "START TRANSACTION")},
-         {:ok, results} <- each(conn, statements, limits, 0, []) do
+         :ok <- claim(conn, request, limits, true),
+         {:ok, results} <- each(conn, statements, limits, 0, []),
+         :ok <- store(conn, request, results, limits) do
       case Conn.command(conn, "COMMIT") do
         {:ok, _} -> {:ok, results}
         {:error, error} -> {:error, %{error: error, phase: :commit}}
@@ -419,6 +571,10 @@ defmodule MarionetteDB.Adapter.MariaDB do
     else
       {:begin, {:error, error}} ->
         {:error, %{error: error, phase: :connect}}
+
+      :taken ->
+        _ = Conn.command(conn, "ROLLBACK")
+        replay(conn, request, limits)
 
       {:error, %{error: :undecodable} = failure} ->
         # The connection cannot be used again. Closing it rolls the transaction back.
@@ -428,6 +584,128 @@ defmodule MarionetteDB.Adapter.MariaDB do
         # Closing the connection would roll back anyway; this just does it promptly.
         _ = Conn.command(conn, "ROLLBACK")
         {:error, failure}
+    end
+  end
+
+  # A schema statement commits by itself and cannot share a transaction with
+  # the key. The key is looked up first and recorded just after the statement:
+  # if the connection is lost in between, a retry runs the statement again.
+  defp keyed_ddl(conn, statements, limits, request) do
+    case lookup(conn, request, limits) do
+      :none ->
+        with {:ok, results} <- each(conn, statements, limits, 0, []) do
+          _ = remember(conn, request, results, limits, true)
+          {:ok, results}
+        end
+
+      found ->
+        found
+    end
+  end
+
+  @key_table "`#{RetryKey.table()}`"
+
+  @create_key_table "CREATE TABLE IF NOT EXISTS #{@key_table} (" <>
+                      "retry_key VARBINARY(128) NOT NULL PRIMARY KEY, " <>
+                      "request_hash BINARY(32) NOT NULL, " <>
+                      "result MEDIUMBLOB, " <>
+                      "created_at DATETIME(6) NOT NULL, " <>
+                      "KEY created_at (created_at)) ENGINE=InnoDB"
+
+  # Old keys go a hundred at a time, on the next keyed write to the same
+  # database. A failure here changes nothing and is left for the next one.
+  defp prune(_conn, nil, _limits), do: :ok
+
+  defp prune(conn, request, limits) do
+    _ =
+      Conn.run(
+        conn,
+        "DELETE FROM #{@key_table} WHERE created_at < UTC_TIMESTAMP(6) - INTERVAL ? SECOND LIMIT 100",
+        [request.retention_seconds],
+        limits
+      )
+
+    :ok
+  end
+
+  defp claim(_conn, nil, _limits, _create?), do: :ok
+
+  defp claim(conn, request, limits, create?) do
+    sql = "INSERT INTO #{@key_table} (retry_key, request_hash, created_at) VALUES (?, ?, UTC_TIMESTAMP(6))"
+
+    case Conn.run(conn, sql, [request.key, request.hash], limits) do
+      {:ok, _} ->
+        :ok
+
+      {:error, {:engine, 1062, _}} ->
+        :taken
+
+      {:error, {:engine, 1146, _}} when create? ->
+        # First use, or the tenant dropped the table. Creating it commits the
+        # transaction, which is still empty.
+        with {:ok, _} <- Conn.command(conn, @create_key_table),
+             {:ok, _} <- Conn.command(conn, "START TRANSACTION") do
+          claim(conn, request, limits, false)
+        else
+          {:error, error} -> {:error, %{error: error, phase: :retry_key}}
+        end
+
+      {:error, error} ->
+        {:error, %{error: error, phase: :retry_key}}
+    end
+  end
+
+  defp store(_conn, nil, _results, _limits), do: :ok
+
+  defp store(conn, request, results, limits) do
+    case request.seal.(results) do
+      {:ok, sealed} ->
+        sql = "UPDATE #{@key_table} SET result = ? WHERE retry_key = ?"
+
+        case Conn.run(conn, sql, [sealed, request.key], limits) do
+          {:ok, _} -> :ok
+          {:error, error} -> {:error, %{error: error, phase: :retry_key}}
+        end
+
+      {:error, reason} ->
+        {:error, %{error: reason, phase: :retry_key}}
+    end
+  end
+
+  defp remember(conn, request, results, limits, create?) do
+    sql =
+      "INSERT INTO #{@key_table} (retry_key, request_hash, result, created_at) " <>
+        "VALUES (?, ?, ?, UTC_TIMESTAMP(6))"
+
+    with {:ok, sealed} <- request.seal.(results) do
+      case Conn.run(conn, sql, [request.key, request.hash, sealed], limits) do
+        {:error, {:engine, 1146, _}} when create? ->
+          with {:ok, _} <- Conn.command(conn, @create_key_table),
+               do: remember(conn, request, results, limits, false)
+
+        other ->
+          other
+      end
+    end
+  end
+
+  defp lookup(conn, request, limits) do
+    sql = "SELECT request_hash, result FROM #{@key_table} WHERE retry_key = ?"
+
+    case Conn.run(conn, sql, [request.key], limits) do
+      {:ok, %{rows: [[hash, stored]]}} -> {:replay, hash, stored}
+      {:ok, %{rows: []}} -> :none
+      {:error, {:engine, 1146, _}} -> :none
+      {:error, error} -> {:error, %{error: error, phase: :retry_key}}
+    end
+  end
+
+  defp replay(conn, request, limits) do
+    case lookup(conn, request, limits) do
+      {:replay, _, _} = found -> found
+      # Pruned in the moment since the insert failed.
+      :none -> {:error, %{error: :retry_key_vanished, phase: :replay}}
+      {:error, failure} -> {:error, %{failure | phase: :replay}}
     end
   end
 
@@ -446,7 +724,7 @@ defmodule MarionetteDB.Adapter.MariaDB do
         ) ::
           {:ok, [MarionetteDB.Result.t()]} | {:error, failure()}
   def service_execute(%Host{} = host, which, database, statements, limits, on_connected) do
-    database == nil or check_name!(database)
+    database == nil or check_name!(host, database)
     creds = Map.fetch!(host, which)
 
     case Conn.connect(host, Keyword.fetch!(creds, :username), Keyword.fetch!(creds, :password), database) do
@@ -473,7 +751,7 @@ defmodule MarionetteDB.Adapter.MariaDB do
   @spec export(Host.t(), String.t(), (iodata() -> :ok | {:error, term()}), (non_neg_integer() -> any())) ::
           {:ok, %{tables: non_neg_integer(), rows: non_neg_integer()}} | {:error, failure()}
   def export(%Host{} = host, name, write, on_connected) do
-    check_name!(name)
+    check_name!(host, name)
     creds = Map.fetch!(host, :reader)
 
     case Conn.connect(host, Keyword.fetch!(creds, :username), Keyword.fetch!(creds, :password), name) do
@@ -515,14 +793,16 @@ defmodule MarionetteDB.Adapter.MariaDB do
     end)
   end
 
-  defp account(host, name), do: "'#{name}'@'#{host.account_host}'"
+  defp account(host, name, access), do: "'#{Credentials.account_name(name, access)}'@'#{host.account_host}'"
 
-  defp check_name!(name) do
-    Credentials.valid_physical_name?(name) or raise ArgumentError, "invalid physical name"
+  defp valid_name?(host, name), do: Credentials.valid_physical_name?(name, host.name_prefix)
+
+  defp check_name!(host, name) do
+    valid_name?(host, name) or raise ArgumentError, "invalid physical name"
   end
 
-  defp check_identity!(name, secret) do
-    check_name!(name)
+  defp check_identity!(host, name, secret) do
+    check_name!(host, name)
     (is_binary(secret) and secret =~ ~r/\A[A-Za-z0-9_-]{32,}\z/) or raise ArgumentError, "invalid secret"
   end
 end

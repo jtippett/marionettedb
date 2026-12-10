@@ -44,18 +44,40 @@ defmodule MarionetteDB.Instance do
   end
 
   @doc """
-  The password of a record's account. `{:error, :unknown_key}` when it was made
-  with a master key this node was not given.
+  The password of one of a record's accounts (`:write` or `:read`).
+  `{:error, :unknown_key}` when it was made with a master key this node was not given.
   """
-  def secret(%__MODULE__{keys: keys}, record) do
+  def secret(%__MODULE__{keys: keys}, record, access \\ :write) do
     case Map.fetch(keys, record.key_id) do
       {:ok, key} ->
-        {:ok,
-         MarionetteDB.Credentials.derive(key, record.host_id, record.physical_name, record.credential_version)}
+        account = MarionetteDB.Credentials.account_name(record.physical_name, access)
+        {:ok, MarionetteDB.Credentials.derive(key, record.host_id, account, record.credential_version)}
 
       :error ->
         {:error, :unknown_key}
     end
+  end
+
+  @doc "The passwords of both of a record's accounts."
+  def secrets(%__MODULE__{} = instance, record) do
+    with {:ok, write} <- secret(instance, record, :write),
+         {:ok, read} <- secret(instance, record, :read) do
+      {:ok, %{write: write, read: read}}
+    end
+  end
+
+  @doc """
+  The account options a record's database is provisioned with: the statement
+  time limit and how many connections each account may hold.
+  """
+  def account_options(%__MODULE__{policy: policy}, record) do
+    effective = MarionetteDB.Policy.for_database(policy, record)
+
+    %{
+      statement_seconds: div(max(policy.query_timeout_ms, policy.transaction_timeout_ms), 1000) + 5,
+      write_connections: effective.max_write_connections,
+      read_connections: policy.max_read_connections
+    }
   end
 end
 
