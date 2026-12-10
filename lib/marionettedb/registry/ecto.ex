@@ -38,11 +38,19 @@ if Code.ensure_loaded?(Ecto.Schema) do
         field(:size_bytes, :integer)
         field(:allocated_bytes, :integer)
         field(:stats_at, :utc_datetime_usec)
+        field(:max_database_bytes, :integer)
+        field(:max_tables, :integer)
+        field(:max_write_connections, :integer)
       end
     end
 
     defmodule Migration do
-      @moduledoc "Table definition. Call `up/0` and `down/0` from an application migration."
+      @moduledoc """
+      Table definition. Call `up/0` and `down/0` from an application migration.
+
+      A table created by 0.1 needs the columns added in 0.2: call
+      `upgrade_from_0_1/0` from a new migration.
+      """
       use Ecto.Migration
 
       def up do
@@ -70,6 +78,9 @@ if Code.ensure_loaded?(Ecto.Schema) do
           add(:size_bytes, :bigint)
           add(:allocated_bytes, :bigint)
           add(:stats_at, :utc_datetime_usec)
+          add(:max_database_bytes, :bigint)
+          add(:max_tables, :integer)
+          add(:max_write_connections, :integer)
         end
 
         create(
@@ -84,9 +95,18 @@ if Code.ensure_loaded?(Ecto.Schema) do
       end
 
       def down, do: drop(table(:marionettedb_databases))
+
+      @doc "Adds the per-database limits of 0.2 to a table created by 0.1. All are nullable."
+      def upgrade_from_0_1 do
+        alter table(:marionettedb_databases) do
+          add(:max_database_bytes, :bigint)
+          add(:max_tables, :integer)
+          add(:max_write_connections, :integer)
+        end
+      end
     end
 
-    @fields ~w(id tenant_id external_key host_id physical_name credential_version key_id generation created_at last_access_at purge_after last_error table_count size_bytes allocated_bytes stats_at)a
+    @fields ~w(id tenant_id external_key host_id physical_name credential_version key_id generation created_at last_access_at purge_after last_error table_count size_bytes allocated_bytes stats_at max_database_bytes max_tables max_write_connections)a
 
     @impl true
     def fetch(repo, tenant_id, key) do
@@ -106,10 +126,16 @@ if Code.ensure_loaded?(Ecto.Schema) do
       %Row{}
       |> Ecto.Changeset.change(row)
       |> Ecto.Changeset.unique_constraint(:live_key, name: :marionettedb_databases_live_key)
+      |> Ecto.Changeset.unique_constraint(:physical_name, name: :marionettedb_databases_physical_name_index)
       |> repo.insert()
       |> case do
-        {:ok, row} -> {:ok, to_record(row)}
-        {:error, _changeset} -> {:error, :conflict}
+        {:ok, row} ->
+          {:ok, to_record(row)}
+
+        {:error, changeset} ->
+          if Keyword.has_key?(changeset.errors, :physical_name),
+            do: {:error, :name_taken},
+            else: {:error, :conflict}
       end
     end
 

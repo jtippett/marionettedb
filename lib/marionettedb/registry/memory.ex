@@ -27,7 +27,16 @@ defmodule MarionetteDB.Registry.Memory do
           r.tenant_id == rec.tenant_id and r.external_key == rec.external_key and r.state != :deleted
         end)
 
-      if live?, do: {{:error, :conflict}, recs}, else: {{:ok, rec}, Map.put(recs, rec.id, rec)}
+      cond do
+        live? ->
+          {{:error, :conflict}, recs}
+
+        Enum.any?(recs, fn {_, r} -> r.physical_name == rec.physical_name end) ->
+          {{:error, :name_taken}, recs}
+
+        true ->
+          {{:ok, rec}, Map.put(recs, rec.id, rec)}
+      end
     end)
   end
 

@@ -27,6 +27,10 @@ defmodule MarionetteDB.Registry do
       :stats_at,
       # Which master key made the current password. See MarionetteDB.Credentials.key_id/1.
       :key_id,
+      # This database's own limits; nil means the instance policy's. See MarionetteDB.Policy.
+      :max_database_bytes,
+      :max_tables,
+      :max_write_connections,
       credential_version: 1,
       state: :provisioning,
       generation: 1
@@ -42,8 +46,12 @@ defmodule MarionetteDB.Registry do
   @callback fetch(handle, tenant_id :: String.t(), external_key :: String.t()) :: {:ok, Record.t()} | :error
   @callback fetch_by_id(handle, id :: String.t()) :: {:ok, Record.t()} | :error
 
-  @doc "Inserts a new record. Fails with `:conflict` if the tenant already has a live record for the key."
-  @callback insert(handle, Record.t()) :: {:ok, Record.t()} | {:error, :conflict}
+  @doc """
+  Inserts a new record. Fails with `:conflict` if the tenant already has a live
+  record for the key, and with `:name_taken` if any record, deleted or not,
+  already has the physical name.
+  """
+  @callback insert(handle, Record.t()) :: {:ok, Record.t()} | {:error, :conflict | :name_taken}
 
   @doc """
   Applies `changes` if the stored generation still equals `generation`, and
