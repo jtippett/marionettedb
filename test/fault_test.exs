@@ -174,6 +174,90 @@ defmodule MarionetteDB.FaultTest do
     end
   end
 
+  describe "a keyed write cut at every point" do
+    # Whatever the first call answered, repeating it with the same key through a
+    # healthy node must apply the write exactly once and answer what was applied.
+    defp keyed_sweep(c, op, applied) do
+      {:ok, _} =
+        MarionetteDB.query(
+          c.db,
+          c.good,
+          "CREATE TABLE IF NOT EXISTS k (id BIGINT PRIMARY KEY AUTO_INCREMENT, n BIGINT)"
+        )
+
+      # The key table exists before calibrating, so every run sends the same records.
+      {:ok, _} = op.(c.ctx, next_id(), "calibrate-#{next_id()}")
+      total = records(c.proxy, fn -> {:ok, _} = op.(c.ctx, next_id(), "count-#{next_id()}") end)
+      assert total >= 6
+
+      outcomes =
+        for k <- 1..total, how <- [:forward, :drop] do
+          id = next_id()
+          key = "key-#{id}"
+          FaultProxy.arm(c.proxy, {:cut, k, how})
+          first = op.(c.ctx, id, key)
+          FaultProxy.disarm(c.proxy)
+
+          assert {:ok, again} = op.(c.good, id, key), "#{inspect({k, how})}: the repeat failed"
+          assert {:ok, ^again} = op.(c.good, id, key), "#{inspect({k, how})}: a third call differed"
+
+          {:ok, %{rows: rows}} = MarionetteDB.query(c.db, c.good, "SELECT id FROM k WHERE n = ?", [id])
+          assert length(rows) == applied, "#{inspect({k, how})}: applied #{length(rows)} times"
+          assert applied?(again, rows), "#{inspect({k, how})}: the answer does not describe the applied write"
+
+          case first do
+            {:ok, _} ->
+              assert first == {:ok, again}, "#{inspect({k, how})}: the repeat changed the answer"
+
+            {:error, %Error{category: category}} ->
+              assert category in [:outcome_unknown, :unavailable, :timeout]
+          end
+
+          first
+        end
+
+      # The sweep reached both the lost-COMMIT case and the not-applied case.
+      assert Enum.any?(outcomes, &match?({:error, %Error{category: :outcome_unknown}}, &1))
+      assert Enum.any?(outcomes, &match?({:error, %Error{category: :unavailable}}, &1))
+    end
+
+    test "of a single write: a repeat with the key applies it exactly once", c do
+      op = fn ctx, n, key ->
+        MarionetteDB.query(c.db, ctx, "INSERT INTO k (n) VALUES (?)", [n], retry_key: key)
+      end
+
+      keyed_sweep(c, fn ctx, n, key -> with {:ok, r} <- op.(ctx, n, key), do: {:ok, [r]} end, 1)
+    end
+
+    test "of a transaction: a repeat with the key applies it exactly once and answers the first result", c do
+      op = fn ctx, n, key ->
+        MarionetteDB.transaction(
+          c.db,
+          ctx,
+          [
+            {"INSERT INTO k (n) VALUES (?)", [n]},
+            {"INSERT INTO k (n) VALUES (?)", [n]},
+            {"SELECT MIN(id) FROM k WHERE n = ?", [n]}
+          ],
+          retry_key: key
+        )
+      end
+
+      keyed_sweep(c, op, 2)
+    end
+  end
+
+  # The stored answer names the rows that were really written.
+  defp applied?([%{last_insert_id: id} | rest], rows) do
+    ids = rows |> List.flatten() |> Enum.sort()
+
+    id == hd(ids) and
+      Enum.all?(rest, fn
+        %{rows: [[min]]} -> min == hd(ids)
+        %{last_insert_id: next} -> next in ids
+      end)
+  end
+
   describe "a server that stops answering" do
     test "never hangs a caller, and a write it may have applied is reported as unknown", c do
       insert = fn id -> MarionetteDB.query(c.db, c.ctx, "INSERT INTO f VALUES (?)", [id]) end

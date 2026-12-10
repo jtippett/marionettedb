@@ -41,22 +41,22 @@ defmodule MarionetteDB.TestSupport do
     record
   end
 
-  @doc "Logs in directly as the tenant account, with no gateway in the way."
-  def direct(instance_name, db) do
+  @doc "Logs in directly as one of the tenant's accounts (`:write` or `:read`), with no gateway in the way."
+  def direct(instance_name, db, access \\ :write) do
     instance = Instance.fetch!(instance_name)
     record = record(instance_name, db)
 
     Conn.connect(
       instance.host,
-      record.physical_name,
-      elem(Instance.secret(instance, record), 1),
+      MarionetteDB.Credentials.account_name(record.physical_name, access),
+      elem(Instance.secret(instance, record, access), 1),
       record.physical_name
     )
   end
 
   @doc "Runs raw SQL directly as the tenant and returns the adapter's result."
-  def direct_sql(instance_name, db, sql) do
-    {:ok, conn} = direct(instance_name, db)
+  def direct_sql(instance_name, db, sql, access \\ :write) do
+    {:ok, conn} = direct(instance_name, db, access)
 
     try do
       Conn.command(conn, sql)

@@ -183,6 +183,99 @@ defmodule MarionetteDB.IsolationTest do
     MarionetteDB.Adapter.MariaDB.Conn.close(held)
   end
 
+  describe "the read-only account" do
+    test "can read its own database", %{a: a} do
+      {:ok, _} = direct_sql(VDB.Test, a, "INSERT IGNORE INTO own VALUES (7)")
+      assert {:ok, %{rows: [[7]]}} = direct_sql(VDB.Test, a, "SELECT id FROM own WHERE id = 7", :read)
+      assert {:ok, %{rows: [["own", _]]}} = direct_sql(VDB.Test, a, "SHOW CREATE TABLE own", :read)
+    end
+
+    test "cannot write or change the schema, even inside a read-only transaction", %{a: a} do
+      statements = [
+        "INSERT INTO own VALUES (100)",
+        "REPLACE INTO own VALUES (100)",
+        "UPDATE own SET id = 101",
+        "DELETE FROM own",
+        "CREATE TABLE planted (id INT PRIMARY KEY)",
+        "CREATE TABLE copy AS SELECT * FROM own",
+        "CREATE TABLE IF NOT EXISTS own (id INT)",
+        "CREATE OR REPLACE TABLE own (id INT)",
+        "ALTER TABLE own ADD COLUMN z INT",
+        "ALTER TABLE own FORCE",
+        "CREATE INDEX i ON own (id)",
+        "CREATE UNIQUE INDEX i ON own (id)",
+        "DROP INDEX `PRIMARY` ON own",
+        "DROP TABLE own",
+        "TRUNCATE TABLE own",
+        "RENAME TABLE own TO moved",
+        "CREATE VIEW v AS SELECT * FROM own",
+        "CREATE TEMPORARY TABLE tmp1 (id INT)",
+        "LOCK TABLES own WRITE",
+        "CREATE DATABASE `#{String.duplicate("f", 3)}`",
+        "DROP DATABASE IF EXISTS `x`"
+      ]
+
+      for sql <- statements do
+        assert denied?(direct_sql(VDB.Test, a, sql, :read)), "not denied: #{sql}"
+      end
+
+      # A read-only transaction alone would have let the DDL through; the grants do not.
+      {:ok, conn} = direct(VDB.Test, a, :read)
+      alias MarionetteDB.Adapter.MariaDB.Conn
+      {:ok, _} = Conn.command(conn, "START TRANSACTION READ ONLY")
+      assert denied?(Conn.command(conn, "CREATE TABLE inside_ro (id INT PRIMARY KEY)"))
+      assert denied?(Conn.command(conn, "DROP TABLE own"))
+      Conn.close(conn)
+
+      assert {:ok, %{rows: [[1]]}} =
+               direct_sql(
+                 VDB.Test,
+                 a,
+                 "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'own'"
+               )
+    end
+
+    test "cannot read another tenant's database or the control plane", %{a: a, b_name: b_name} do
+      for sql <- [
+            "SELECT * FROM `#{b_name}`.secrets",
+            "SELECT * FROM own WHERE id IN (SELECT id FROM `#{b_name}`.secrets)",
+            "USE `#{b_name}`",
+            "SHOW TABLES FROM `#{b_name}`",
+            "SELECT * FROM mysql.user",
+            "SELECT * FROM mysql.global_priv",
+            "SELECT * FROM mysql.db",
+            "SHOW GRANTS FOR '#{b_name}'@'%'",
+            "SELECT * FROM marionettedb_registry_test.marionettedb_databases",
+            "GRANT SELECT ON *.* TO CURRENT_USER"
+          ] do
+        assert denied?(direct_sql(VDB.Test, a, sql, :read)), "not denied: #{sql}"
+      end
+    end
+
+    test "cannot kill another account's session", %{a: a, b: b} do
+      alias MarionetteDB.Adapter.MariaDB.Conn
+
+      for {victim, access} <- [{b, :write}, {b, :read}, {a, :write}] do
+        {:ok, conn} = direct(VDB.Test, victim, access)
+        assert denied?(direct_sql(VDB.Test, a, "KILL #{Conn.connection_id(conn)}", :read))
+        assert {:ok, _} = Conn.command(conn, "SELECT 1")
+        Conn.close(conn)
+      end
+    end
+
+    test "has only SELECT, on its own database, and several connections", %{a: a, a_name: a_name} do
+      assert {:ok, %{rows: grants}} = direct_sql(VDB.Test, a, "SHOW GRANTS", :read)
+      grants = List.flatten(grants)
+      assert length(grants) == 2
+      assert Enum.any?(grants, &(&1 =~ "GRANT SELECT ON `#{a_name}`.* TO `#{a_name}_ro`@`%`"))
+      assert Enum.any?(grants, &(&1 =~ "REQUIRE SSL" and &1 =~ "MAX_USER_CONNECTIONS 4"))
+
+      held = for _ <- 1..4, do: elem(direct(VDB.Test, a, :read), 1)
+      assert {:error, {:engine, 1226, _}} = direct(VDB.Test, a, :read)
+      Enum.each(held, &MarionetteDB.Adapter.MariaDB.Conn.close/1)
+    end
+  end
+
   test "the tenant account requires TLS", %{a: a} do
     instance = MarionetteDB.Instance.fetch!(VDB.Test)
     rec = record(VDB.Test, a)
