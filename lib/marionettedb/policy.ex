@@ -5,10 +5,12 @@ defmodule MarionetteDB.Policy do
 
   `max_database_bytes`, `max_tables` and `max_write_connections` are defaults: a
   database may carry its own values, given when it is created or later with
-  `MarionetteDB.Admin.set_limits/3`.
+  `MarionetteDB.Admin.set_limits/3`. A database with its own size limit has a
+  file-space limit of three times that, whatever `max_allocated_bytes` says.
 
     * `max_write_connections` - concurrent connections of a database's read-write account (1).
     * `max_read_connections` - concurrent connections of its read-only account (4).
+      A changed connection limit reaches existing databases' accounts at the next reconciler run.
     * `auto_purge` - whether the background worker drops databases whose retention has run
       out (true). Set it to false when the application keeps its own deletion clock and calls
       `MarionetteDB.Admin.purge/2` itself.

@@ -500,7 +500,8 @@ defmodule MarionetteDB.Adapter.MariaDB do
   each autocommitted; trusted internal use), `:transaction` (all statements in
   one transaction), `{:keyed, request}` (a transaction under a retry key) or
   `{:keyed_ddl, request}` (one schema statement under a retry key, best
-  effort). `request` comes from `MarionetteDB.RetryKey.request/5`.
+  effort). `request` holds the key, a fingerprint of the request, the
+  retention in seconds and a function that seals the results for storage.
   `on_connected` receives the server connection id as soon as login succeeds,
   before any statement is sent, so the caller can cancel.
 

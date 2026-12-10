@@ -17,6 +17,11 @@ defmodule MarionetteDB do
 
   Every call returns `{:ok, value}` or `{:error, %MarionetteDB.Error{}}`. Nothing
   holds a connection between calls, and agents cannot rely on session state.
+
+  Each database has two accounts on the server: a read-write one and a
+  read-only one that holds only `SELECT`. A call uses the read-write account
+  unless it passes `access: :read`. A write that may have to be repeated takes
+  a `retry_key:`; see `transaction/4`.
   """
 
   alias MarionetteDB.{
