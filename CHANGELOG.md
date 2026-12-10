@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## 0.2.0 - 2026-12-10
+
 ### Added
 
 - A read-only account per database, holding only `SELECT` on it and allowed `max_read_connections` connections at once (4 by default). `query/5` and `transaction/4` take `access: :read` to use it; `:write`, the read-write account, stays the default, and `describe/2` reads through the read-only account. Provisioning, verification, rotation, locking, purging and the reconciler cover both accounts. The read-only account is the database's name with `_ro` added and has its own derived password.
