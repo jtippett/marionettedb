@@ -17,8 +17,8 @@ defmodule MarionetteDB.Policy do
     * `retry_key_retention_ms` - how long a retry key is kept at least (24 hours). See
       `MarionetteDB.transaction/4`.
     * `max_retry_result_bytes` - the largest result a retry key stores (64 KiB).
-    * `migration_timeout_ms` - the longest `MarionetteDB.migrate/4` may take, and so the longest
-      it can hold writes off (60 seconds).
+    * `migration_timeout_ms` - the migration's work budget (60 seconds). Server rollback
+      can hold writers longer. Checking the outcome can also delay the response.
     * `max_migration_bytes` - the size of all migration files together (1 MiB).
 
   At most 64 requests can use a database's read-write account at once, whatever

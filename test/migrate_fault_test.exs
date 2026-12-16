@@ -180,7 +180,13 @@ defmodule MarionetteDB.MigrateFaultTest do
           how <- [:forward, :drop],
           do: [{{:cut, k, how}, @holder}, {{:cut, 3, :drop}, @settle}]
 
-    outcomes = with_writer(c, fn -> sweep(c, files, faults) end)
+    # The record number of RENAME changes when a concurrent writer owns a
+    # slot. First cover the swap with stable record numbers, then exercise
+    # every cut again under writes. Every attempt still checks the data and retry.
+    stable = sweep(c, files, faults)
+    files = Enum.reduce(faults, files, fn _, current -> next_file(current) end)
+    concurrent = with_writer(c, fn -> sweep(c, files, faults) end)
+    outcomes = stable ++ concurrent
     unknown = Enum.filter(outcomes, &match?({_, _, {:error, %Error{category: :outcome_unknown}}}, &1))
     assert Enum.any?(unknown, fn {_, applied, _} -> applied end)
     assert Enum.any?(outcomes, &match?({_, false, {:error, %Error{category: :unavailable}}}, &1))

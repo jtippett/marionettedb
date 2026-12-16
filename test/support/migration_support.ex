@@ -22,10 +22,12 @@ defmodule MarionetteDB.TestSupport.Migration do
 
   @doc "The statement a migration file is running at the moment, with its session: `[id, account, sql]`, or nil."
   def running_file(name) do
+    # The SQL is visible during preparation too. Inject faults only once
+    # the server is executing the long query on the temporary account.
     %{rows: rows} =
       root!(
         "SELECT ID, USER, INFO FROM information_schema.processlist " <>
-          "WHERE USER LIKE 'vdb--#{Hold.id(name)}%' AND INFO LIKE '%SHA2%'"
+          "WHERE USER LIKE 'vdb--#{Hold.id(name)}%' AND COMMAND = 'Execute' AND STATE = 'Sending data' AND INFO LIKE '%SHA2%'"
       )
 
     List.first(rows)

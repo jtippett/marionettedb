@@ -342,8 +342,9 @@ defmodule MarionetteDB do
   ## Limits
 
     * Time and space: copying takes time in proportion to the data, writes are
-      held for all of it, and the server briefly needs room for a second copy. The
-      whole call is limited by the policy's `migration_timeout_ms`.
+      held for all of it, and the server briefly needs room for a second copy.
+      The policy's `migration_timeout_ms` limits the work. A server rollback can
+      keep writes waiting longer and checking the outcome can take extra time.
     * Files hold the same SQL as `query/5` accepts, with `;` between statements.
       Not supported: parameters, `START TRANSACTION` and `COMMIT`, `DELIMITER`,
       and views, triggers, procedures, events and sequences.

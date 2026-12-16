@@ -2,7 +2,7 @@
 
 Private, persistent SQL databases on a shared MariaDB server: one real database and two restricted accounts (read-write and read-only) per logical key, for example one per AI conversation thread. Agents write native MariaDB SQL; the application never handles credentials, physical names or connections.
 
-**Status:** 0.1.0, for trying out. Phases 2 and 3 of the [specification](https://github.com/jtippett/marionettedb/blob/main/marionettedb-v1-spec.md) are implemented: the safe execution core, and lifecycle and administration. Hardening is under way: fault injection, verified TLS, a capacity benchmark, credential rotation and independent review are done; runbooks and testing across several machines are not. Not ready for production.
+**Status:** 0.2.0, for trying out. Copy-and-swap migrations are unreleased. Phases 2 and 3 of the [specification](https://github.com/jtippett/marionettedb/blob/main/marionettedb-v1-spec.md) are implemented: the safe execution core, and lifecycle and administration. Hardening is under way: fault injection, verified TLS, a capacity benchmark, credential rotation and independent review are done; runbooks and testing across several machines are not. Not ready for production.
 
 ## Try it
 
@@ -17,7 +17,7 @@ iex quickstart.exs       # the same, then a prompt with the instance still runni
 ## Installation
 
 ```elixir
-{:marionettedb, "~> 0.1.0"}
+{:marionettedb, "~> 0.2.0"}
 ```
 
 Requires Elixir 1.17 or later and MariaDB 12.3. `ecto_sql` is optional and only needed for the Ecto registry and audit sink.
@@ -129,7 +129,7 @@ As a safety net, a migration compares each table's last change time before and a
 | A long read or an export | Delays the swap; beyond the time limit the migration returns `:busy` and changes nothing |
 | A second `migrate/4` | Waits for the first, then applies only what is still missing |
 | A dump by an operator (`mariadb-dump --single-transaction`) | If its snapshot is older than the swap it fails with error 1412, "Table definition has changed", and must be run again |
-| Time | Grows with the amount of data, since every row is written twice (about 1.6 s for 200,000 rows of 500 bytes on a laptop). `migration_timeout_ms` (60 s) limits the whole call |
+| Time | Grows with the amount of data, since every row is written twice (about 1.6 s for 200,000 rows of 500 bytes on a laptop). `migration_timeout_ms` (60 s) limits migration work. Rollback can hold writers longer and checking the outcome can delay the answer |
 | A node that lost power in the middle of a write | The server may keep its session, and with it the one write connection and the hold, until `wait_timeout`. Suspending and resuming the database ends it |
 | Space | The server briefly holds two copies, and the size quota does not count the second |
 

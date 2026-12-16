@@ -53,8 +53,8 @@ defmodule MarionetteDB.Adapter.MariaDB.Hold do
   @doc "Takes every slot, waiting for the writers that hold them until `deadline` (monotonic ms)."
   @spec close(Conn.t(), String.t(), integer()) :: :ok | {:error, :held | Conn.error()}
   def close(conn, id, deadline) do
-    # First every free slot at once. No new writer gets in after that, so what is
-    # left to wait for is only the requests already running.
+    # Take the free slots first. Until we hold the last slot, a new writer
+    # can still claim one that another writer has just released.
     sql = ["SELECT ", Enum.map_intersperse(0..(@slots - 1), ", ", &"GET_LOCK('#{slot(id, &1)}', 0)")]
 
     with {:ok, %{rows: [taken]}} <- Conn.command(conn, sql) do

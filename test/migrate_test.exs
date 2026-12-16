@@ -61,6 +61,47 @@ defmodule MarionetteDB.MigrateTest do
   @init {"migrations/0001_init.sql",
          "CREATE TABLE notes (id INT PRIMARY KEY AUTO_INCREMENT, body VARCHAR(99));\nINSERT INTO notes (body) VALUES ('a;b');"}
 
+  # Exercise the real swap and settlement reads. Drop the first answer and
+  # deterministically let another node acquire the lock before settlement.
+  defmodule LostReply do
+    alias MarionetteDB.Adapter.MariaDB
+
+    def migrate({host, _next}, name, plan, ready, options, connected) do
+      {:ok, ["2"], _} = MariaDB.migrate(host, name, plan, ready, options, connected)
+      {:error, %{phase: :swap, error: {:network, :closed}}}
+    end
+
+    def settle_migration({host, next}, name, wait) do
+      next.()
+      MariaDB.settle_migration(host, name, wait)
+    end
+  end
+
+  test "a lost swap answer is still success when a later migration settled first", c do
+    first = [{"1", "CREATE TABLE t (id INT PRIMARY KEY)"}]
+    second = first ++ [{"2", "INSERT INTO t VALUES (2)"}]
+    third = second ++ [{"3", "INSERT INTO t VALUES (3)"}]
+    assert {:ok, %{applied: ["1"]}} = migrate(c, first)
+
+    next = fn ->
+      assert {:ok, %{applied: ["3"]}} = MarionetteDB.migrate(c.db, c.other, third)
+    end
+
+    node = Instance.fetch!(VDB.Test)
+    instance = %{node | adapter: LostReply, host: {node.host, next}}
+    {:ok, files} = MarionetteDB.Migrations.parse(second, node.policy)
+    limits = %{timeout_ms: 30_000, cancel_grace_ms: 300, max_rows: 100, max_result_bytes: 4096}
+
+    result = MarionetteDB.Migrator.run(instance, record(VDB.Test, c.db), files, ["2"], limits)
+    assert names(c) == ~w(1 2 3)
+    assert rows(c, "SELECT id FROM t ORDER BY id") == [[2], [3]]
+    assert result == {:ok, ["2"]}
+    assert {:error, %Error{details: %{reason: :missing}}} = migrate(c, second)
+
+    assert {:error, %Error{details: %{reason: :changed}}} =
+             migrate(c, first ++ [{"2", "INSERT INTO t VALUES (99)"}] ++ [List.last(third)])
+  end
+
   describe "applying files" do
     test "runs new ones in order, records them, and runs nothing twice", c do
       second = {"migrations/0002_more.sql", "ALTER TABLE notes ADD n INT NOT NULL DEFAULT 7; -- done\n"}

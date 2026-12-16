@@ -86,6 +86,12 @@ defmodule MarionetteDB.Adapter.MariaDB.CopySwap do
       # Nothing after this changes the live tables, so writers need not wait for
       # the clean-up. Nor does it change the outcome: whatever stays behind is
       # found again by its name.
+      # A copy that timed out can leave a tiny statement budget on this session.
+      # The swap already resets it on the normal path.
+      if match?({:error, _}, result) do
+        _ = Conn.command(conn, "SET SESSION max_statement_time = 0")
+      end
+
       _ = Hold.open(conn, id)
       _ = clear(host, conn, id)
       result

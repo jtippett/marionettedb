@@ -114,13 +114,18 @@ defmodule MarionetteDB.Migrator do
   # Once the migration lock is ours the old session is gone, so what the record
   # says now is final. `unsettled` is the answer if it cannot be read.
   defp settle(instance, name, files, expected, unsettled, not_applied) do
-    with {:ok, applied} <- instance.adapter.settle_migration(instance.host, name, @settle_ms),
-         {:ok, []} <- Migrations.pending(applied, files) do
-      {:ok, expected}
-    else
-      {:ok, _still_pending} -> {:error, not_applied}
-      {:error, %Error{}} -> {:error, not_applied}
-      {:error, _} -> {:error, unsettled}
+    case instance.adapter.settle_migration(instance.host, name, @settle_ms) do
+      {:ok, applied} ->
+        # Another publisher may have appended more files before we got the
+        # lock back. Only the names and hashes from this request matter here.
+        hashes = Map.new(applied)
+
+        if Enum.all?(files, fn file -> hashes[file.name] == file.hash end),
+          do: {:ok, expected},
+          else: {:error, not_applied}
+
+      {:error, _} ->
+        {:error, unsettled}
     end
   end
 
