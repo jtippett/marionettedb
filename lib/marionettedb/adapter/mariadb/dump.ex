@@ -44,10 +44,10 @@ defmodule MarionetteDB.Adapter.MariaDB.Dump do
     # Session settings of a trusted account: render timestamps in UTC, and let
     # the cursor spill as far as the server-wide temporary-space limit allows.
 
-    # The retry-key table is the library's bookkeeping, not the tenant's data.
+    # The library's own tables are bookkeeping, not the tenant's data.
     tables_sql =
       "SELECT table_name, table_type FROM information_schema.tables " <>
-        "WHERE table_schema = '#{name}' AND table_name <> '#{MarionetteDB.RetryKey.table()}' " <>
+        "WHERE table_schema = '#{name}' AND table_name NOT IN (#{MarionetteDB.Migrations.reserved_sql()}) " <>
         "ORDER BY table_name"
 
     with {:ok, _} <- step(Conn.command(conn, "SET SESSION time_zone = '+00:00'"), 0),

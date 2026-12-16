@@ -15,6 +15,7 @@ defmodule MarionetteDB.Reconciler do
   | `:lock_mismatch` | An account's lock disagrees with the record's state | Locked or unlocked |
   | `:undeleted` | Objects remain for a record already marked deleted | Dropped |
   | `:orphan_database`, `:orphan_account`, `:orphan_read_account` | An object named with this instance's prefix and no record at all | Reported only |
+  | `:migration_leftover` | Copies left by a migration that was interrupted | Dropped |
   | `:prepared_xa` | A prepared XA transaction, which should never exist | Rolled back |
 
   `:account_*` findings are about a database's read-write account, and
@@ -53,6 +54,7 @@ defmodule MarionetteDB.Reconciler do
 
         findings =
           xa(instance, inventory.prepared_xa) ++
+            migration_copies(instance, inventory.migration_copies, records) ++
             Enum.flat_map(records, &check(instance, &1, inventory, started, stall_ms)) ++
             unknown(instance, inventory, known)
 
@@ -94,6 +96,33 @@ defmodule MarionetteDB.Reconciler do
     Enum.map(identifiers, fn xid ->
       action = if instance.adapter.rollback_xa(instance.host, xid) == :ok, do: :repaired, else: :failed
       %{kind: :prepared_xa, database_id: nil, physical_name: nil, action: action}
+    end)
+  end
+
+  # A migration that is still running holds a lock, and its copies are left alone.
+  defp migration_copies(_instance, [], _records), do: []
+
+  defp migration_copies(instance, ids, records) do
+    by_id = Map.new(records, &{MarionetteDB.Adapter.MariaDB.Hold.id(&1.physical_name), &1})
+
+    Enum.flat_map(ids, fn id ->
+      {database_id, name} =
+        case by_id do
+          %{^id => record} -> {record.id, record.physical_name}
+          _ -> {nil, nil}
+        end
+
+      action =
+        case instance.adapter.sweep_migration(instance.host, id) do
+          :in_use -> nil
+          {:ok, 0} -> nil
+          {:ok, _} -> :repaired
+          {:error, _} -> :failed
+        end
+
+      if action,
+        do: [%{kind: :migration_leftover, database_id: database_id, physical_name: name, action: action}],
+        else: []
     end)
   end
 

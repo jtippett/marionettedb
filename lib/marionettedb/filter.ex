@@ -6,8 +6,9 @@ defmodule MarionetteDB.Filter do
   filter protects availability: it keeps tenants away from the few things the
   server lets any account do (changing its own session limits, `DATA DIRECTORY`,
   `XA`, user locks, server-wide `SHOW`), and it rejects anything it cannot
-  tokenize with certainty. It also keeps tenant SQL away from the table that
-  holds retry keys (`marionettedb_retry_keys`), whatever the letter case.
+  tokenize with certainty. It also keeps tenant SQL away from the library's own
+  tables (`marionettedb_retry_keys` and `marionettedb_migrations`), whatever
+  the letter case.
 
   It is not a parser. It relies on two facts the adapter guarantees: every
   statement is sent as a single prepared statement, which the server refuses to
@@ -90,6 +91,63 @@ defmodule MarionetteDB.Filter do
       _ -> :none
     end
   end
+
+  @doc """
+  Splits a migration file into its statements at each `;` outside quotes and
+  comments, leaving out pieces that hold only comments and white space. It
+  reads text as `classify/1` does, and refuses nothing: each piece must still be
+  classified, which is where unterminated text is caught.
+  """
+  @spec split(binary()) :: [binary()]
+  def split(sql) when is_binary(sql), do: split(sql, 0, 0, false, [])
+
+  # `from` is where the current statement starts, `at` the reading position.
+  defp split(sql, from, at, text?, acc) do
+    case sql do
+      <<_::binary-size(^at), ?;, _::binary>> ->
+        split(sql, at + 1, at + 1, false, piece(sql, from, at, text?, acc))
+
+      <<_::binary-size(^at), q, rest::binary>> when q in [?', ?", ?`] ->
+        split(sql, from, at + 1 + quoted_size(rest, q, q != ?`, 0), true, acc)
+
+      # An executable comment is kept so that classify/1 refuses it.
+      <<_::binary-size(^at), "/*", c, _::binary>> when c in [?!, ?M, ?m] ->
+        split(sql, from, until(sql, at + 2, "*/"), true, acc)
+
+      <<_::binary-size(^at), "/*", _::binary>> ->
+        next = until(sql, at + 2, "*/")
+        # An unterminated comment counts as text, so that it is refused and not dropped.
+        split(sql, from, next, text? or not closed?(sql, at + 2, next), acc)
+
+      <<_::binary-size(^at), "#", _::binary>> ->
+        split(sql, from, until(sql, at + 1, "\n"), text?, acc)
+
+      <<_::binary-size(^at), "--", c, _::binary>> when is_ws(c) ->
+        split(sql, from, until(sql, at + 2, "\n"), text?, acc)
+
+      <<_::binary-size(^at), "--">> ->
+        split(sql, from, at + 2, text?, acc)
+
+      <<_::binary-size(^at), c, _::binary>> ->
+        split(sql, from, at + 1, text? or not is_ws(c), acc)
+
+      _ ->
+        sql |> piece(from, at, text?, acc) |> Enum.reverse()
+    end
+  end
+
+  defp piece(_sql, _from, _at, false, acc), do: acc
+  defp piece(sql, from, at, true, acc), do: [sql |> binary_part(from, at - from) |> String.trim() | acc]
+
+  # The position just after the next `stop`, or the end of the text.
+  defp until(sql, at, stop) do
+    case :binary.match(sql, stop, scope: {at, byte_size(sql) - at}) do
+      {found, size} -> found + size
+      :nomatch -> byte_size(sql)
+    end
+  end
+
+  defp closed?(sql, at, next), do: next - 2 >= at and binary_part(sql, next - 2, 2) == "*/"
 
   @doc """
   Replaces each `{{name}}` that stands in SQL proper with `names[name]`, quoted
@@ -304,18 +362,18 @@ defmodule MarionetteDB.Filter do
   defp no_server_metadata([_ | rest]), do: no_server_metadata(rest)
   defp no_server_metadata([]), do: :ok
 
-  @reserved String.upcase(MarionetteDB.RetryKey.table())
+  @reserved Enum.map(MarionetteDB.Migrations.reserved_tables(), &String.upcase/1)
 
   defp no_reserved_names(tokens) do
-    reserved? =
-      Enum.any?(tokens, fn
-        {:word, w} -> w == @reserved
-        {:ident, text} -> String.upcase(text, :ascii) == @reserved
-        _ -> false
+    reserved =
+      Enum.find_value(tokens, fn
+        {:word, w} when w in @reserved -> w
+        {:ident, text} -> Enum.find(@reserved, &(&1 == String.upcase(text, :ascii)))
+        _ -> nil
       end)
 
-    if reserved?,
-      do: {:error, "#{MarionetteDB.RetryKey.table()} is reserved for MarionetteDB's own use"},
+    if reserved,
+      do: {:error, "#{String.downcase(reserved)} is reserved for MarionetteDB's own use"},
       else: :ok
   end
 

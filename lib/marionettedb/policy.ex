@@ -17,6 +17,12 @@ defmodule MarionetteDB.Policy do
     * `retry_key_retention_ms` - how long a retry key is kept at least (24 hours). See
       `MarionetteDB.transaction/4`.
     * `max_retry_result_bytes` - the largest result a retry key stores (64 KiB).
+    * `migration_timeout_ms` - the longest `MarionetteDB.migrate/4` may take, and so the longest
+      it can hold writes off (60 seconds).
+    * `max_migration_bytes` - the size of all migration files together (1 MiB).
+
+  At most 64 requests can use a database's read-write account at once, whatever
+  `max_write_connections` says.
   """
 
   defstruct query_timeout_ms: 10_000,
@@ -50,7 +56,9 @@ defmodule MarionetteDB.Policy do
             max_read_connections: 4,
             auto_purge: true,
             retry_key_retention_ms: 24 * 3_600_000,
-            max_retry_result_bytes: 65_536
+            max_retry_result_bytes: 65_536,
+            migration_timeout_ms: 60_000,
+            max_migration_bytes: 1_048_576
 
   @type t :: %__MODULE__{}
 

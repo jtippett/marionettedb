@@ -91,6 +91,10 @@ defmodule MarionetteDB.Executor do
       {:error, %{phase: :connect, error: {:engine, code, _}}} when code in @busy_codes ->
         retry(instance, record, mode, statements, kind, limits, busy_until)
 
+      # A migration is holding writers off. Nothing has been sent.
+      {:error, %{phase: :connect, error: :held}} ->
+        retry(instance, record, mode, statements, kind, limits, busy_until)
+
       {:error, %{phase: :connect, error: {:engine, code, _}}} when code in @login_codes ->
         {:login_refused, code}
 
@@ -161,6 +165,14 @@ defmodule MarionetteDB.Executor do
         {:error, Error.new(:internal_error, "the request failed unexpectedly")}
     end
   end
+
+  @doc """
+  Runs trusted work that changes a database, under the same deadline and
+  cancellation. Returns what `fun` returned, `{:deadline, error}` or `:crashed`;
+  after either of the last two the caller must find out what happened.
+  """
+  @spec run_change(Instance.t(), map(), ((non_neg_integer() -> any()) -> term())) :: term()
+  def run_change(%Instance{} = instance, limits, fun), do: with_deadline(instance, :write, limits, fun)
 
   # Runs `fun` in a supervised task that owns the connection, and enforces the deadline.
   defp with_deadline(instance, kind, limits, fun) do
@@ -383,16 +395,19 @@ defmodule MarionetteDB.Executor do
     Error.new(category(code, message), prefix <> sanitize(message, name), code)
   end
 
-  defp category(code, _) when code in [1044, 1045, 1142, 1143, 1227, 1370], do: :forbidden
-  defp category(code, _) when code in [1317, 1969, 3024], do: :timeout
-  defp category(code, _) when code in [1205, 1213], do: :conflict
-  defp category(code, _) when code in [201, 1114, 1153], do: :quota_exceeded
-  defp category(code, _) when code in @busy_codes, do: :busy
+  @doc false
+  def category(code, message)
+  def category(code, _) when code in [1044, 1045, 1142, 1143, 1227, 1370], do: :forbidden
+  def category(code, _) when code in [1317, 1969, 3024], do: :timeout
+  # 1412: the tables a transaction was reading were replaced by a migration.
+  def category(code, _) when code in [1205, 1213, 1412], do: :conflict
+  def category(code, _) when code in [201, 1114, 1153], do: :quota_exceeded
+  def category(code, _) when code in @busy_codes, do: :busy
 
-  defp category(1290, message),
+  def category(1290, message),
     do: if(message =~ "max-session-mem-used", do: :quota_exceeded, else: :invalid_sql)
 
-  defp category(_, _), do: :invalid_sql
+  def category(_, _), do: :invalid_sql
 
   @doc false
   # Engine messages name the physical database and account. Agents see neither.

@@ -1,0 +1,224 @@
+defmodule MarionetteDB.Migrator do
+  @moduledoc false
+  # Runs one migration and says honestly how it ended.
+  #
+  # The adapter does the work in a supervised task. Its only step that touches the
+  # live database is the last one, a single statement, so every failure before it
+  # means "nothing changed". When the answer to that statement is lost, or the task
+  # dies, the record inside the database settles it: it was written into the copy,
+  # so it is there if and only if the copy was swapped in.
+
+  alias MarionetteDB.{Admission, Error, Executor, Instance, Migrations, Policy}
+  alias MarionetteDB.Registry.Record
+
+  # On top of the migration's own limit, so that it normally stops by itself.
+  @margin_ms 3_000
+  @settle_ms 10_000
+
+  @spec run(Instance.t(), Record.t(), [Migrations.file()], [String.t()], map()) ::
+          {:ok, [String.t()]} | {:error, Error.t()}
+  def run(%Instance{} = instance, record, files, expected, limits) do
+    started = System.monotonic_time()
+    name = record.physical_name
+    policy = Policy.for_database(instance.policy, record)
+
+    options = %{
+      deadline: System.monotonic_time(:millisecond) + limits.timeout_ms,
+      max_tables: if(policy.quota_action == :restrict, do: policy.max_tables),
+      limits: limits
+    }
+
+    outcome =
+      Executor.run_change(instance, %{limits | timeout_ms: limits.timeout_ms + @margin_ms}, fn on_connected ->
+        case Admission.acquire(instance.admission) do
+          :ok ->
+            try do
+              instance.adapter.migrate(
+                instance.host,
+                name,
+                &Migrations.pending(&1, files),
+                fn -> ready(instance, record.id) end,
+                options,
+                on_connected
+              )
+            after
+              Admission.release(instance.admission)
+            end
+
+          :full ->
+            {:error, %{error: :held, phase: :prepare}}
+        end
+      end)
+
+    {result, held_ms} =
+      case outcome do
+        {:ok, applied, %{held_ms: held_ms}} -> {{:ok, applied}, held_ms}
+        {:error, failure} -> {failed(instance, record, files, expected, failure), nil}
+        {:deadline, _} -> {settle(instance, name, files, expected, unknown(), timeout()), nil}
+        :crashed -> {settle(instance, name, files, expected, unknown(), crashed()), nil}
+      end
+
+    :telemetry.execute(
+      [:marionettedb, :migrate, :stop],
+      Map.reject(
+        %{duration: System.monotonic_time() - started, held_ms: held_ms},
+        fn {_, value} -> value == nil end
+      ),
+      %{
+        instance: instance.name,
+        database_id: record.id,
+        result: if(match?({:ok, _}, result), do: :ok, else: elem(result, 1).category)
+      }
+    )
+
+    result
+  end
+
+  # Asked just before the swap: a database suspended, deleted or purged meanwhile is left alone.
+  defp ready(instance, id) do
+    case Instance.registry(instance, :fetch_by_id, [id]) do
+      {:ok, %Record{state: :ready}} ->
+        :ok
+
+      _ ->
+        {:error,
+         Error.new(
+           :conflict,
+           "the database was suspended or deleted while the migration ran; nothing was changed"
+         )}
+    end
+  rescue
+    MarionetteDB.RegistryError ->
+      {:error, Error.new(:unavailable, "the registry could not be reached; nothing was changed")}
+  end
+
+  # ---- settling ----------------------------------------------------------
+
+  defp failed(instance, record, files, expected, %{phase: :swap} = failure) do
+    settle(instance, record.physical_name, files, expected, unknown(), describe(failure, instance, record))
+  end
+
+  defp failed(instance, record, files, expected, failure) do
+    error = describe(failure, instance, record)
+
+    # A lost connection leaves the copies behind; settling also clears them away.
+    if lost?(failure.error),
+      do: settle(instance, record.physical_name, files, expected, error, error),
+      else: {:error, error}
+  end
+
+  defp lost?({:network, _}), do: true
+  defp lost?({:engine, 1927, _}), do: true
+  defp lost?(_), do: false
+
+  # Once the migration lock is ours the old session is gone, so what the record
+  # says now is final. `unsettled` is the answer if it cannot be read.
+  defp settle(instance, name, files, expected, unsettled, not_applied) do
+    with {:ok, applied} <- instance.adapter.settle_migration(instance.host, name, @settle_ms),
+         {:ok, []} <- Migrations.pending(applied, files) do
+      {:ok, expected}
+    else
+      {:ok, _still_pending} -> {:error, not_applied}
+      {:error, %Error{}} -> {:error, not_applied}
+      {:error, _} -> {:error, unsettled}
+    end
+  end
+
+  defp unknown do
+    Error.new(
+      :outcome_unknown,
+      "the connection to the storage host was lost, so the migration may or may not have been applied; " <>
+        "run it again with the same files, nothing is applied twice"
+    )
+  end
+
+  defp timeout, do: Error.new(:timeout, "the migration exceeded its time limit; nothing was changed")
+  defp crashed, do: Error.new(:internal_error, "the migration failed unexpectedly; nothing was changed")
+
+  # ---- describing --------------------------------------------------------
+
+  defp describe(%{error: %Error{} = error}, _instance, _record), do: error
+
+  defp describe(%{error: :held}, _instance, _record) do
+    Error.new(
+      :busy,
+      "the database is busy with another migration or with writes that did not end in time; " <>
+        "nothing was changed, try again shortly"
+    )
+  end
+
+  defp describe(%{error: :readers}, _instance, _record) do
+    Error.new(
+      :busy,
+      "a long read or an export kept the database's tables in use; nothing was changed, try again shortly"
+    )
+  end
+
+  defp describe(%{error: :out_of_time}, _instance, _record), do: timeout()
+
+  defp describe(%{error: {:disturbed, table}}, _instance, _record) do
+    Error.new(
+      :conflict,
+      "#{table} was changed during the migration by something that does not wait for migrations, " <>
+        "so the migration was abandoned; nothing was lost. Find that writer before trying again: " <>
+        "it may be a server running an older release"
+    )
+  end
+
+  defp describe(%{error: {:uncopyable, table, why}}, _instance, _record),
+    do:
+      Error.new(
+        :unsupported_sql,
+        "#{table} cannot be carried through a migration: #{why}; nothing was changed"
+      )
+
+  defp describe(%{error: {:too_many_tables, count, max}}, _instance, _record) do
+    Error.new(
+      :quota_exceeded,
+      "the migration would leave #{count} tables, more than the limit of #{max}; nothing was changed"
+    )
+  end
+
+  defp describe(%{error: error, phase: {:file, file, n}}, instance, record) do
+    {category, text, code} =
+      case error do
+        {:engine, 1927, _} -> {:unavailable, "the connection was lost", nil}
+        {:engine, code, message} -> {Executor.category(code, message), clean(message, instance, record), code}
+        {:network, _} -> {:unavailable, "the connection was lost", nil}
+        :undecodable -> {:invalid_sql, "its result holds a value that cannot be read", nil}
+        _ -> {:internal_error, "unexpected failure", nil}
+      end
+
+    %{
+      Error.new(category, "#{file}, statement #{n} failed: #{text}. Nothing was changed.", code)
+      | details: %{reason: :failed, file: file}
+    }
+  end
+
+  defp describe(%{error: {:engine, code, _}}, _instance, _record) when code in [1317, 1969], do: timeout()
+
+  defp describe(%{error: {:engine, code, message}}, instance, record) do
+    Error.new(
+      :unavailable,
+      "the storage host could not carry out the migration: #{clean(message, instance, record)}; nothing was changed",
+      code
+    )
+  end
+
+  defp describe(_failure, _instance, _record),
+    do:
+      Error.new(
+        :unavailable,
+        "the storage host could not be reached, or the connection was lost; nothing was changed"
+      )
+
+  # Messages may name the copy as well as the database itself.
+  defp clean(message, instance, record) do
+    ~r/#{instance.host.name_prefix}--[0-9a-f]{24}[co]/
+    |> Regex.scan(message)
+    |> List.flatten()
+    |> Enum.uniq()
+    |> Enum.reduce(message, &Executor.sanitize(&2, &1))
+    |> Executor.sanitize(record.physical_name)
+  end
+end
