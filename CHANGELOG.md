@@ -6,6 +6,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `MarionetteDB.migrate/4` applies a list of SQL migration files in order of their names, all or nothing: the files run on a copy of the database, which one atomic `RENAME TABLE` puts in place. Applied files are recorded by name and SHA-256 inside the database, and a changed, missing or out-of-order file is refused. `MarionetteDB.migrations/2` lists them.
+- A write hold on the database server, shared by all gateway nodes, that keeps writes from being lost while a migration runs. It ends with the session that holds it.
+- Policy options `migration_timeout_ms` (60 seconds) and `max_migration_bytes` (1 MiB).
+- `MarionetteDB.Error` has `details`, which names the file at fault when a migration is refused.
+- Reconciler finding `:migration_leftover`, and telemetry event `[:marionettedb, :migrate, :stop]`.
+
+### Changed
+
+- Every session on a read-write account takes a server lock before its first statement, which costs one round trip. At most 64 such sessions per database can be open at once.
+- Tenant SQL may not name the table `marionettedb_migrations`.
+- MariaDB error 1412 (a table was replaced during a read transaction) is reported as `:conflict` instead of `:invalid_sql`.
+
+### Upgrading from 0.2
+
+**In two steps. A write from a node still running 0.2 is not held during a migration and can be lost.**
+
+1. Deploy this release to every node that shares the registry, with nothing calling `migrate/4`. Make sure no process of an older release is left, including workers and consoles.
+2. Only then enable whatever calls `migrate/4`.
+
+Roll back in reverse: stop the calls to `migrate/4` first. No registry migration and no new grants are needed. A tenant that already has its own table named `marionettedb_migrations` must rename it before the upgrade.
+
 ## 0.2.0 - 2026-12-10
 
 ### Added

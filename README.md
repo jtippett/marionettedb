@@ -70,6 +70,12 @@ context = MarionetteDB.Context.new(MyApp.MDB, tenant_id: "acme")
     limits: [max_database_bytes: 500 * 1_048_576, max_tables: 20, max_write_connections: 2])
 ```
 
+```elixir
+# A schema kept in files. Those already applied are skipped; the new ones all take effect, or none does.
+files = for path <- Path.wildcard("migrations/*.sql"), do: {path, File.read!(path)}
+{:ok, %{applied: ["migrations/0002_index.sql"]}} = MarionetteDB.migrate(db, context, files)
+```
+
 Every call returns `{:ok, value}` or `{:error, %MarionetteDB.Error{category: ..., message: ...}}`. The message is safe to show to an agent.
 
 ## What is implemented
@@ -80,6 +86,7 @@ Every call returns `{:ok, value}` or `{:error, %MarionetteDB.Error{category: ...
 - **Bounded execution.** One short-lived connection per request, prepared statements only, a deadline with server-side cancellation, and results read through a cursor up to a row and byte limit.
 - **Honest outcomes.** A write whose response is lost returns `:outcome_unknown` and is never replayed.
 - **Retry keys.** With `retry_key:` a write or transaction stores its key and result in the tenant's database in the same transaction, so repeating the call with the same key answers the first result instead of running again. This settles `:outcome_unknown`. A recorded key is answered even if the database has gone over its quota since; only a new key is refused for size. See `MarionetteDB.transaction/4`.
+- **Migrations.** `migrate/4` applies a set of SQL files to a copy of the database and swaps it in with one atomic statement, so a failure or crash leaves the database as it was. See [Migrations](#migrations), and read its upgrade steps before the first one.
 - **Derived credentials.** Tenant passwords are computed from a master key and never stored, a different one for each account. One database's passwords, or the master key itself, can be rotated while everything stays in use.
 - **Self-repair.** A tenant that drops its own database or changes its own password is restored on the next request.
 - **Registry.** A behaviour with an Ecto implementation and an in-memory one for tests.
@@ -88,7 +95,50 @@ Every call returns `{:ok, value}` or `{:error, %MarionetteDB.Error{category: ...
 - **Administration.** An inventory of every database, schema inspection, read-only SQL that can join across tenant databases, and size measurement in bounded background batches.
 - **Audit.** Every privileged read and lifecycle operation is recorded before and after it happens; if the record cannot be written, the action is refused.
 - **Export.** A streaming logical dump of one database to a configured destination, read from one consistent snapshot while the database stays in use.
-- **Reconciler.** Finishes interrupted creations and purges, resets drifted grants, lock state and character sets, reports orphans, and rolls back stray XA transactions.
+- **Reconciler.** Finishes interrupted creations and purges, resets drifted grants, lock state and character sets, drops the copies of interrupted migrations, reports orphans, and rolls back stray XA transactions.
+
+## Migrations
+
+`MarionetteDB.migrate/4` takes the complete list of migration files as `{name, sql}` pairs and applies those the database does not have yet, in order of their names. Names and SHA-256 hashes are recorded inside the database; a file that was changed, removed or added out of order after the fact is refused with `:conflict`, and `error.details` names it. `MarionetteDB.migrations/2` lists what is applied.
+
+MariaDB commits at every schema statement and cannot roll a migration back. So the library holds off new writes, copies every table to a scratch database, runs the files there as a temporary account that can reach nothing else, and puts the copy in place with one `RENAME TABLE`, which the server does wholly or not at all. The record of applied files is part of the copy and arrives with it, which is how a repeated call knows what an interrupted one achieved. The database keeps its name, accounts, grants and locks.
+
+### Before the first migration: a two-step upgrade
+
+The write hold is a lock on the database server, so it covers every gateway node. But it stops only sessions that ask for it, and only releases after 0.2.0 do. **A write sent by a node running 0.2.0 or older is not held, and can be lost when the tables are swapped.**
+
+1. Deploy this release to every node that shares the registry, with nothing calling `migrate/4` yet. Wait until no process of an older release is left, including job workers, consoles and nodes that are draining.
+2. Only then enable whatever calls `migrate/4`.
+
+To go back to an older release, do it in reverse: stop calling `migrate/4`, let a running call end, then roll back. An older release also does not know the record of applied files: it would list `marionettedb_migrations` among the tenant's tables and let tenant SQL change it.
+
+The library assumes that **nothing else writes to a tenant database while it is migrated**. These would go around the hold:
+
+- an operator's client or script that uses root, the provisioning account or a tenant's derived password;
+- loading an export into a database that is in use;
+- replication or a change-capture tool that applies changes to this server.
+
+As a safety net, a migration compares each table's last change time before and after, and gives up with `:conflict` if one moved. Those times have a resolution of one second and the check is made just before the swap, so it misses many: against steady writes from an unheld node in our tests it stopped only about one migration in four. Do not rely on it.
+
+### What to expect while one runs
+
+| | |
+|---|---|
+| Calls on the read-write account (the default, also for reads) | Wait up to `busy_wait_ms`, then `:busy`. Nothing was applied, so they are safe to repeat |
+| Calls with `access: :read` | See the old tables until the swap, the new ones after. A read transaction that spans it may get `:conflict` |
+| A long read or an export | Delays the swap; beyond the time limit the migration returns `:busy` and changes nothing |
+| A second `migrate/4` | Waits for the first, then applies only what is still missing |
+| A dump by an operator (`mariadb-dump --single-transaction`) | If its snapshot is older than the swap it fails with error 1412, "Table definition has changed", and must be run again |
+| Time | Grows with the amount of data, since every row is written twice (about 1.6 s for 200,000 rows of 500 bytes on a laptop). `migration_timeout_ms` (60 s) limits the whole call |
+| A node that lost power in the middle of a write | The server may keep its session, and with it the one write connection and the hold, until `wait_timeout`. Suspending and resuming the database ends it |
+| Space | The server briefly holds two copies, and the size quota does not count the second |
+
+### Not supported
+
+- In files: parameters, `START TRANSACTION` and `COMMIT`, `DELIMITER`, views, triggers, procedures, events, sequences, system-versioned tables, and everything else `query/5` refuses. A file is UTF-8 text with `;` between statements. Its bytes are hashed as given, so a change of line endings is a change.
+- In the database: a view, sequence or system-versioned table made by an operator, and a table that has rows but only generated columns, are refused with `:unsupported_sql`. A trigger makes the server refuse the swap. In each case nothing changes.
+- Exports carry the tables and rows, not the record of applied files. A database loaded from one starts with no record.
+- At most 64 requests can use one database's read-write account at once, whatever `max_write_connections` says.
 
 ## Administration
 
@@ -194,9 +244,10 @@ Every call returns `{:ok, value}` or `{:error, %MarionetteDB.Error{}}`; none rai
 | Registry down | Databases used within the last `registry_ttl_ms` (5 s) keep working; then `:unavailable` | Nothing to repair |
 | Node at `max_concurrent_executions` | `:busy` after `busy_wait_ms` | Clears by itself |
 | The calling process is killed mid-statement | (no caller) | The server session is ended at once |
+| A node or connection dies during a migration | `:unavailable`, `:timeout` or the true result, read back from the database; `:outcome_unknown` only if that read fails too | The server ends the hold with the session, so writes go on. Repeat the call with the same files. Copies left behind are dropped by the next migration, the reconciler or a purge |
 | A worker dies while creating or purging a database | `:unavailable` for that call | The next `open/3` with `create: true` finishes a creation; the maintenance worker finishes a purge |
 
-These are tested by breaking the connection at every point of a write, a transaction, a schema change, a creation, a purge and a keyed write in turn ([test/fault_test.exs](https://github.com/jtippett/marionettedb/blob/main/test/fault_test.exs)).
+These are tested by breaking the connection at every point of a write, a transaction, a schema change, a creation, a purge, a keyed write and a migration in turn ([test/fault_test.exs](https://github.com/jtippett/marionettedb/blob/main/test/fault_test.exs), [test/migrate_fault_test.exs](https://github.com/jtippett/marionettedb/blob/main/test/migrate_fault_test.exs)).
 
 ## Registry
 
@@ -210,7 +261,10 @@ The suite runs against a real MariaDB in Docker on `127.0.0.1:3307`:
 test/support/db.sh      # start the test server (add "fresh" to recreate it)
 mix test
 FUZZ_CANDIDATES=100000 mix test test/filter_fuzz_test.exs   # the long fuzz run
+mix test test/migrate_fault_test.exs --only server_crash    # kills and restarts the server 40 times
 ```
+
+`MARIONETTEDB_TEST_CONTAINER` and `MARIONETTEDB_TEST_PORT` choose another container name and port, for `db.sh` and the suite alike.
 
 `db.sh` generates a private certificate authority and a server certificate for `localhost` on first use, so the suite connects with verified TLS. The capacity benchmark is in [bench/](https://github.com/jtippett/marionettedb/tree/main/bench); its results are in [bench/RESULTS.md](https://github.com/jtippett/marionettedb/blob/main/bench/RESULTS.md).
 
@@ -225,6 +279,9 @@ FUZZ_CANDIDATES=100000 mix test test/filter_fuzz_test.exs   # the long fuzz run
 | `lib/marionettedb/adapter/mariadb.ex` | Provisioning, locking, cancellation and execution SQL |
 | `lib/marionettedb/adapter/mariadb/conn.ex` | The only module that uses `MyXQL.Client` |
 | `lib/marionettedb/adapter/mariadb/dump.ex` | The streaming exporter |
+| `lib/marionettedb/adapter/mariadb/hold.ex` | The write hold |
+| `lib/marionettedb/adapter/mariadb/copy_swap.ex` | Copying a database, running files on the copy, swapping it in |
+| `lib/marionettedb/migrations.ex`, `lib/marionettedb/migrator.ex` | The rules for migration files; running one and settling its outcome |
 | `lib/marionettedb/registry/` | Registry implementations |
 | `lib/marionettedb/admin.ex` | Administrative API |
 | `lib/marionettedb/lifecycle.ex` | Suspend, resume, delete, restore, purge |
