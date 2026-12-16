@@ -15,7 +15,7 @@ defmodule MarionetteDB.FaultTest do
   @moduletag timeout: 300_000
 
   setup_all do
-    {:ok, proxy} = FaultProxy.start_link(3307)
+    {:ok, proxy} = FaultProxy.start_link(port())
 
     {:ok, _} =
       MarionetteDB.start_link(

@@ -85,7 +85,7 @@ defmodule MarionetteDB.ExportTest do
 
     {out, 0} =
       System.shell(
-        "docker exec -i marionettedb-test mariadb -h127.0.0.1 -uroot -ptest-root #{target} < '#{path}' 2>&1"
+        "docker exec -i #{container()} mariadb -h127.0.0.1 -uroot -ptest-root #{target} < '#{path}' 2>&1"
       )
 
     assert out == ""

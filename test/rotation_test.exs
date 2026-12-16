@@ -87,7 +87,7 @@ defmodule MarionetteDB.RotationTest do
   end
 
   test "a rotation that cannot reach the host is finished by the next request" do
-    {:ok, proxy} = FaultProxy.start_link(3307)
+    {:ok, proxy} = FaultProxy.start_link(port())
 
     start_supervised!(
       {MarionetteDB,
