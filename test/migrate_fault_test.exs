@@ -327,19 +327,31 @@ defmodule MarionetteDB.MigrateFaultTest do
 
   # Runs a migration whose swap answer is lost and whose settling session goes
   # silent once it holds the lock; cancelling goes through `canceller`.
-  defp settle_silently(c, files, canceller) do
+  defp settle_silently(c, files, canceller), do: Task.async(settling(c, files, canceller))
+
+  defp settling(c, files, canceller) do
     {file, _} = List.last(files)
     node = Instance.fetch!(VDB.MigrateFault)
     host = %{host: Instance.fetch!(VDB.Test).host, silenced: node.host, test: self(), canceller: canceller}
     instance = %{node | adapter: SilentSettle, host: host}
     {:ok, parsed} = MarionetteDB.Migrations.parse(files, node.policy)
     limits = %{timeout_ms: 10_000, cancel_grace_ms: 300, max_rows: 100, max_result_bytes: 4096}
+    record = record(VDB.Test, c.db)
     FaultProxy.arm(c.proxy, {:blackhole, @lock_record})
-
-    Task.async(fn ->
-      MarionetteDB.Migrator.run(instance, record(VDB.Test, c.db), parsed, [file], limits)
-    end)
+    fn -> MarionetteDB.Migrator.run(instance, record, parsed, [file], limits) end
   end
+
+  # A cancel's records: the login, the KILL and the goodbye. Returns the KILL's.
+  defp kill_record(c, node) do
+    FaultProxy.arm(c.proxy, :count)
+    :ok = MarionetteDB.Adapter.MariaDB.cancel(node.host, 2_000_000_000, :query)
+    assert_receive {:fault_proxy, :records, records}, 5_000
+    records - 1
+  end
+
+  # Waits for a task to start under `tasks` that is not one of `seen`.
+  defp next_task(tasks, seen),
+    do: wait_for(fn -> Enum.find(Task.Supervisor.children(tasks), &(&1 not in seen)) end, 1_500)
 
   test "the settling session goes silent holding the migration lock: the call ends, and the lock with it",
        c do
@@ -374,13 +386,7 @@ defmodule MarionetteDB.MigrateFaultTest do
     files = next_file(c.files)
     {file, _} = List.last(files)
     node = Instance.fetch!(VDB.MigrateFault)
-
-    # A cancel's records: the login, the KILL and the goodbye.
-    FaultProxy.arm(c.proxy, :count)
-    :ok = MarionetteDB.Adapter.MariaDB.cancel(node.host, 2_000_000_000, :query)
-    assert_receive {:fault_proxy, :records, records}, 5_000
-    kill = records - 1
-
+    kill = kill_record(c, node)
     task = settle_silently(c, files, node.host)
     # KILL QUERY, then KILL CONNECTION: neither reaches the server, nor is answered.
     FaultProxy.arm(c.proxy, {:silence, kill})
@@ -407,6 +413,52 @@ defmodule MarionetteDB.MigrateFaultTest do
     assert {:ok, %{applied: [^last]}} = MarionetteDB.migrate(c.db, c.good, more)
     assert effects(c, last) == {1, 1}
     assert leftovers(c.name) == []
+  end
+
+  # The caller bounds each request to the canceller, so a canceller must bound
+  # itself when the caller is killed mid-request, or it and its socket are left behind.
+  for {what, n} <- [{"KILL QUERY", 1}, {"KILL CONNECTION", 2}] do
+    test "the caller is killed during a silent #{what}: the canceller still ends, and its socket", c do
+      files = next_file(c.files)
+      {file, _} = List.last(files)
+      node = Instance.fetch!(VDB.MigrateFault)
+      kill = kill_record(c, node)
+      at_rest = Task.Supervisor.children(node.tasks)
+      caller = spawn(settling(c, files, node.host))
+      FaultProxy.arm(c.proxy, {:silence, kill})
+      FaultProxy.arm(c.proxy, {:silence, kill})
+
+      assert_receive {:settling, silent}, 15_000
+      wait_for(fn -> holder(c.name) == silent end)
+      settler = Task.Supervisor.children(node.tasks) -- at_rest
+
+      # The settling limit is 13 s; then KILL QUERY, and 300 ms later KILL CONNECTION.
+      [canceller | _] =
+        Enum.reduce(1..unquote(n), at_rest ++ settler, fn _, seen -> [next_task(node.tasks, seen) | seen] end)
+
+      # Let it log in and send its KILL, which the proxy swallows, then kill the caller.
+      Process.sleep(100)
+      assert Process.alive?(canceller)
+      Process.exit(caller, :kill)
+
+      # Within its 300 ms the canceller is gone, and its socket closed: both silenced
+      # sockets close. The other is the KILL QUERY's, or the watcher's KILL CONNECTION.
+      ref = Process.monitor(canceller)
+      assert_receive {:DOWN, ^ref, _, _, _}, 1_000
+      assert_receive {:fault_proxy, :records, ^kill}, 1_000
+      assert_receive {:fault_proxy, :records, ^kill}, 1_000
+      wait_for(fn -> Task.Supervisor.children(node.tasks) == at_rest end, 100)
+
+      # The silent session went with the caller, and its lock with it.
+      wait_for(fn -> holder(c.name) == nil end, 200)
+      refute one!("SELECT COUNT(*) FROM information_schema.processlist WHERE ID = #{silent}") == 1
+      assert applied?(c, file)
+      more = next_file(files)
+      {last, _} = List.last(more)
+      assert {:ok, %{applied: [^last]}} = MarionetteDB.migrate(c.db, c.good, more)
+      assert effects(c, last) == {1, 1}
+      assert leftovers(c.name) == []
+    end
   end
 
   test "the file's own session is killed: nothing changes", c do

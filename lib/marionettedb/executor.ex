@@ -291,9 +291,12 @@ defmodule MarionetteDB.Executor do
 
   # Asks the host to stop a statement or end a session, waiting at most `ms`
   # for the canceller, whose connection may be as stuck as the one it cancels.
+  # The canceller also ends itself after `ms`, closing its socket, in case the
+  # caller is killed before it can.
   defp cancel(instance, connection_id, what, ms) do
     task =
       Task.Supervisor.async_nolink(instance.tasks, fn ->
+        {:ok, _} = :timer.kill_after(ms)
         instance.adapter.cancel(instance.host, connection_id, what)
       end)
 
