@@ -11,8 +11,8 @@ defmodule MarionetteDB.Adapter.MariaDB do
   them (1142), so reads use such an account.
   """
 
-  alias MarionetteDB.Adapter.MariaDB.Conn
-  alias MarionetteDB.{Credentials, Host, RetryKey}
+  alias MarionetteDB.Adapter.MariaDB.{Conn, CopySwap, Hold}
+  alias MarionetteDB.{Credentials, Host, Migrations, RetryKey}
 
   @grants "SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX"
   @read_grants "SELECT"
@@ -237,23 +237,23 @@ defmodule MarionetteDB.Adapter.MariaDB do
   end
 
   @doc """
-  Refuses new logins to both accounts and ends every open session. Takes effect
-  for all gateway nodes.
+  Refuses new logins to both accounts and ends every open session, and any
+  migration under way. Takes effect for all gateway nodes.
   """
-  @spec lock(Host.t(), String.t()) :: :ok | {:error, Conn.error()}
+  @spec lock(Host.t(), String.t()) :: :ok | {:error, :held | Conn.error()}
   def lock(%Host{} = host, name) do
     check_name!(host, name)
 
-    with_service(
-      host,
-      :provisioner,
-      &run_all(&1, [
-        "ALTER USER #{account(host, name, :write)} ACCOUNT LOCK",
-        "ALTER USER IF EXISTS #{account(host, name, :read)} ACCOUNT LOCK",
-        "KILL USER '#{name}'",
-        "KILL USER '#{Credentials.account_name(name, :read)}'"
-      ])
-    )
+    with_service(host, :provisioner, fn conn ->
+      with {:ok, _} <- CopySwap.stop(host, conn, name),
+           do:
+             run_all(conn, [
+               "ALTER USER #{account(host, name, :write)} ACCOUNT LOCK",
+               "ALTER USER IF EXISTS #{account(host, name, :read)} ACCOUNT LOCK",
+               "KILL USER '#{name}'",
+               "KILL USER '#{Credentials.account_name(name, :read)}'"
+             ])
+    end)
   end
 
   @spec unlock(Host.t(), String.t()) :: :ok | {:error, Conn.error()}
@@ -270,19 +270,22 @@ defmodule MarionetteDB.Adapter.MariaDB do
     )
   end
 
-  @spec drop(Host.t(), String.t()) :: :ok | {:error, Conn.error()}
+  @spec drop(Host.t(), String.t()) :: :ok | {:error, :held | Conn.error()}
   def drop(%Host{} = host, name) do
     check_name!(host, name)
 
     with_service(host, :provisioner, fn conn ->
-      # A locked account's sessions are already gone; kill again in case of a retry after unlock.
-      kill(conn, name)
+      # A copy left by an interrupted migration holds the same data; stopping clears it too.
+      with {:ok, _} <- CopySwap.stop(host, conn, name) do
+        # A locked account's sessions are already gone; kill again in case of a retry after unlock.
+        kill(conn, name)
 
-      run_all(conn, [
-        "DROP DATABASE IF EXISTS `#{name}`",
-        "DROP USER IF EXISTS #{account(host, name, :write)}",
-        "DROP USER IF EXISTS #{account(host, name, :read)}"
-      ])
+        run_all(conn, [
+          "DROP DATABASE IF EXISTS `#{name}`",
+          "DROP USER IF EXISTS #{account(host, name, :write)}",
+          "DROP USER IF EXISTS #{account(host, name, :read)}"
+        ])
+      end
     end)
   end
 
@@ -323,6 +326,8 @@ defmodule MarionetteDB.Adapter.MariaDB do
       `%{name => %{locked: boolean, conforming: boolean, connections: integer}}`. `conforming`
       covers grants, TLS and global privileges; `connections` is the account's connection
       limit, which the reconciler compares with the record.
+    * `:migration_copies` - ids of databases with a copy made by a migration, running or
+      interrupted, to pass to `sweep_migration/2`
     * `:prepared_xa` - identifiers of prepared XA transactions, ready to pass to `rollback_xa/2`
   """
   @spec inventory(Host.t()) :: {:ok, map()} | {:error, Conn.error()}
@@ -375,6 +380,11 @@ defmodule MarionetteDB.Adapter.MariaDB do
            databases: databases,
            accounts: for({:write, name, state} <- accounts, into: %{}, do: {name, state}),
            read_accounts: for({:read, name, state} <- accounts, into: %{}, do: {name, state}),
+           migration_copies:
+             (schemata ++ users)
+             |> Enum.map(fn [name | _] -> CopySwap.scratch_id(host, name) end)
+             |> Enum.reject(&is_nil/1)
+             |> Enum.uniq(),
            prepared_xa: Enum.map(xa, &List.last/1)
          }}
       end
@@ -448,9 +458,9 @@ defmodule MarionetteDB.Adapter.MariaDB do
         # within seconds. Allocated: roughly the files on disk, which only shrink on
         # TRUNCATE, DROP or a table rebuild. Both come from statistics that can lag by
         # tens of seconds after a bulk change.
-        # The retry-key table counts towards size, not towards the table limit.
+        # The library's own tables count towards size, not towards the table limit.
         sql =
-          "SELECT COUNT(NULLIF(table_name, '#{RetryKey.table()}')), " <>
+          "SELECT COUNT(CASE WHEN table_name NOT IN (#{Migrations.reserved_sql()}) THEN 1 END), " <>
             "COALESCE(SUM(GREATEST(CAST(data_length + index_length AS SIGNED) - " <>
             "CAST(data_free AS SIGNED), 0)), 0), COALESCE(SUM(data_length + index_length + data_free), 0) " <>
             "FROM information_schema.tables WHERE table_schema = '#{name}'"
@@ -510,7 +520,8 @@ defmodule MarionetteDB.Adapter.MariaDB do
   the fingerprint and sealed result the first call stored.
 
   On failure the `:phase` says how far execution got, which is what decides
-  whether the outcome is known.
+  whether the outcome is known. `%{phase: :connect, error: :held}` means a
+  migration is holding writers off.
   """
   @spec execute(
           Host.t(),
@@ -532,12 +543,14 @@ defmodule MarionetteDB.Adapter.MariaDB do
         on_connected.(Conn.connection_id(conn))
 
         try do
-          case mode do
-            :transaction -> transaction(conn, statements, limits, nil)
-            {:keyed, request} -> transaction(conn, statements, limits, request)
-            {:keyed_ddl, request} -> keyed_ddl(conn, statements, limits, request)
-            {:keyed_lookup, request} -> keyed_lookup(conn, request, limits)
-            _ -> each(conn, statements, limits, 0, [])
+          with :ok <- enter(conn, name, access) do
+            case mode do
+              :transaction -> transaction(conn, statements, limits, nil)
+              {:keyed, request} -> transaction(conn, statements, limits, request)
+              {:keyed_ddl, request} -> keyed_ddl(conn, statements, limits, request)
+              {:keyed_lookup, request} -> keyed_lookup(conn, request, limits)
+              _ -> each(conn, statements, limits, 0, [])
+            end
           end
         after
           Conn.close(conn)
@@ -545,6 +558,22 @@ defmodule MarionetteDB.Adapter.MariaDB do
 
       {:error, error} ->
         {:error, %{error: error, phase: :connect}}
+    end
+  end
+
+  # Every session that could write takes part in the write hold, whatever it is
+  # about to run. The read-only account cannot write and is never held.
+  defp enter(_conn, _name, :read), do: :ok
+
+  defp enter(conn, name, :write) do
+    case Hold.enter(conn, name) do
+      :ok -> :ok
+      # The session was ended. Nothing of the tenant's was sent.
+      {:error, {:engine, 1927, _}} -> {:error, %{error: {:network, :killed}, phase: :connect}}
+      # The server answered with an error, such as being stopped at the deadline.
+      {:error, {:engine, _, _} = error} -> {:error, %{error: error, phase: {:statement, 0}}}
+      # Held, or the connection is gone. Nothing of the tenant's was sent.
+      {:error, error} -> {:error, %{error: error, phase: :connect}}
     end
   end
 
@@ -759,7 +788,8 @@ defmodule MarionetteDB.Adapter.MariaDB do
   Writes a logical dump of one database through `write`, a function taking
   iodata and returning `:ok` or `{:error, reason}`. The dump names no database,
   so it can be loaded into any empty one. It reads one snapshot and
-  fails if a table's definition changes while it runs.
+  fails if a table is created, dropped, renamed or altered, or a migration
+  swaps in new tables, while it runs.
   """
   @spec export(Host.t(), String.t(), (iodata() -> :ok | {:error, term()}), (non_neg_integer() -> any())) ::
           {:ok, %{tables: non_neg_integer(), rows: non_neg_integer()}} | {:error, failure()}
@@ -781,6 +811,26 @@ defmodule MarionetteDB.Adapter.MariaDB do
         {:error, %{error: error, phase: :connect}}
     end
   end
+
+  # ---- migrations --------------------------------------------------------
+
+  @doc "Applies migration files to a copy and swaps it in. `MarionetteDB.migrate/4` describes the steps."
+  def migrate(%Host{} = host, name, plan, ready, options, on_connected) do
+    check_name!(host, name)
+    CopySwap.run(host, name, plan, ready, options, on_connected)
+  end
+
+  @doc """
+  Waits for a migration whose answer was lost to end, and returns what is
+  applied. `on_connected` receives the server connection id, so the caller can end it.
+  """
+  def settle_migration(%Host{} = host, name, wait_ms, on_connected) do
+    check_name!(host, name)
+    CopySwap.settle(host, name, wait_ms, on_connected)
+  end
+
+  @doc "Removes what an interrupted migration left, by an id from `inventory/1`."
+  def sweep_migration(%Host{} = host, id), do: CopySwap.sweep(host, id)
 
   # ---- helpers -----------------------------------------------------------
 

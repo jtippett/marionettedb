@@ -161,6 +161,23 @@ Admin authorization is separate from agent authorization and has three independe
 
 Every use of `read_content` and `operate` is audited. Export destinations are configured by the application, never supplied by an agent.
 
+### 4.3 Migrations
+
+Added after v1's first phases. `migrate(db, context, files)` applies an ordered set of SQL files, all or nothing.
+
+MariaDB commits at each DDL statement, so the files run on a copy of the database and the copy is swapped in:
+
+1. One session of the provisioning account takes the database's migration lock, then its *write hold*: 64 named user locks (`GET_LOCK`), of which every session on the read-write account takes one before its first statement. Holding all 64 proves that no such session is open and lets none begin.
+2. That session creates two scratch databases and a temporary account with the usual read-write grants on the copy alone. The account recreates the tables from `SHOW CREATE TABLE`; the session copies the rows.
+3. The temporary account runs the files. Tenant SQL never runs as the provisioning account.
+4. The session writes the names and hashes into `marionettedb_migrations` in the copy, drops the temporary account, checks that the database is still `ready`, and runs one `RENAME TABLE` that moves the old tables out and the new ones in. MariaDB 12.3 does this atomically, also across a crash.
+
+Because the hold and the `RENAME` belong to one session, a lost session loses both: a copy that may have missed a write can never go live. `LOCK TABLES` was tried and does not work, because the server refuses `CREATE TABLE` (1100) and `RENAME TABLE` (1192) under it.
+
+A lost answer is settled by taking the migration lock on a new connection, which proves the old session is gone, and reading the record.
+
+The hold binds only writers that ask for it. A release without it must not run against the same databases (see the README's two-step upgrade).
+
 ## 5. Registry
 
 The registry is a durable relational store reached through a behaviour, with one reference implementation in Ecto. It may live in the application's existing database. An in-memory implementation exists for tests only.
@@ -450,6 +467,7 @@ All security-critical tests run against a real, pinned MariaDB.
 - **Concurrency.** Simultaneous requests for one database from several nodes never execute concurrently.
 - **Bounded execution.** Slow queries, lock waits, huge results, a single huge value, large temporary spills and deep recursion neither exhaust the BEAM nor fill the host's disk. Deadlines kill the server-side session.
 - **Outcomes.** Lost responses to writes surface as `:outcome_unknown` and are never replayed.
+- **Migrations.** Cutting the connection at every point, killing any of its sessions, or killing the server leaves the database wholly before or wholly after the migration, with a true answer; a repeat applies each file once; no write accepted on any node is lost.
 - **Statement filter.** Executable comments, multiple statements and disallowed statements are rejected; a fuzzing run finds no statement the filter accepts that the classifier mis-tokenizes.
 - **Durability.** Restarting the gateway or the host loses no acknowledged commit. A host backup and a single-database export both restore.
 - **Audit.** Privileged reads and lifecycle operations are recorded, without secrets.

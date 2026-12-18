@@ -5,7 +5,7 @@ alias MarionetteDB.TestSupport
   MarionetteDB.TestRepo.start_link(
     hostname: "localhost",
     ssl: [cacertfile: MarionetteDB.TestSupport.tls_file("ca.pem")],
-    port: 3307,
+    port: TestSupport.port(),
     username: "root",
     password: "test-root",
     database: "marionettedb_registry_test",
@@ -87,4 +87,4 @@ File.rm_rf!(TestSupport.export_dir())
     maintenance_interval_ms: nil
   )
 
-ExUnit.start()
+ExUnit.start(exclude: [:server_crash])

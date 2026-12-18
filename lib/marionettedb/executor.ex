@@ -5,7 +5,10 @@ defmodule MarionetteDB.Executor do
   # The work happens in a supervised task that owns the connection. The caller
   # waits for it. On deadline the caller asks the storage host to stop the
   # statement, gives the task a moment to report what the server said, and only
-  # then kills the session. What is reported depends on what is actually known:
+  # then kills the session and the task. The canceller's own connection can hang
+  # as well, so every request to it gets the same moment and no more: killing
+  # the task closes its socket, and the server ends a session whose client has
+  # gone. What is reported depends on what is actually known:
   #
   #   * the server confirmed the statement was interrupted  -> :timeout
   #   * a read lost its connection                          -> :timeout / :unavailable
@@ -91,6 +94,10 @@ defmodule MarionetteDB.Executor do
       {:error, %{phase: :connect, error: {:engine, code, _}}} when code in @busy_codes ->
         retry(instance, record, mode, statements, kind, limits, busy_until)
 
+      # A migration is holding writers off. Nothing has been sent.
+      {:error, %{phase: :connect, error: :held}} ->
+        retry(instance, record, mode, statements, kind, limits, busy_until)
+
       {:error, %{phase: :connect, error: {:engine, code, _}}} when code in @login_codes ->
         {:login_refused, code}
 
@@ -162,6 +169,14 @@ defmodule MarionetteDB.Executor do
     end
   end
 
+  @doc """
+  Runs trusted work that changes a database, under the same deadline and
+  cancellation. Returns what `fun` returned, `{:deadline, error}` or `:crashed`;
+  after either of the last two the caller must find out what happened.
+  """
+  @spec run_change(Instance.t(), map(), ((non_neg_integer() -> any()) -> term())) :: term()
+  def run_change(%Instance{} = instance, limits, fun), do: with_deadline(instance, :write, limits, fun)
+
   # Runs `fun` in a supervised task that owns the connection, and enforces the deadline.
   defp with_deadline(instance, kind, limits, fun) do
     caller = self()
@@ -169,7 +184,7 @@ defmodule MarionetteDB.Executor do
 
     task =
       Task.Supervisor.async_nolink(instance.tasks, fn ->
-        watcher = watch(instance, caller, self())
+        watcher = watch(instance, caller, self(), limits.cancel_grace_ms)
 
         fun.(fn connection_id ->
           send(watcher, {:connected, connection_id})
@@ -191,25 +206,25 @@ defmodule MarionetteDB.Executor do
   # The caller enforces the deadline. If the caller itself is killed, nobody
   # would: this process ends the worker and its server session instead of
   # leaving the statement to run to the account's own time limit.
-  defp watch(instance, caller, worker) do
+  defp watch(instance, caller, worker, grace_ms) do
     spawn(fn ->
       caller_ref = Process.monitor(caller)
       worker_ref = Process.monitor(worker)
-      watching(instance, worker, caller_ref, worker_ref, nil)
+      watching(instance, worker, caller_ref, worker_ref, grace_ms, nil)
     end)
   end
 
-  defp watching(instance, worker, caller_ref, worker_ref, connection_id) do
+  defp watching(instance, worker, caller_ref, worker_ref, grace_ms, connection_id) do
     receive do
       {:connected, id} ->
-        watching(instance, worker, caller_ref, worker_ref, id)
+        watching(instance, worker, caller_ref, worker_ref, grace_ms, id)
 
       {:DOWN, ^worker_ref, _, _, _} ->
         :ok
 
       {:DOWN, ^caller_ref, _, _, _} ->
         Process.exit(worker, :kill)
-        if connection_id, do: instance.adapter.cancel(instance.host, connection_id, :connection)
+        if connection_id, do: cancel(instance, connection_id, :connection, grace_ms)
         :telemetry.execute([:marionettedb, :execute, :orphaned], %{count: 1}, %{instance: instance.name})
     end
   end
@@ -245,7 +260,7 @@ defmodule MarionetteDB.Executor do
             # did, a statement may have been sent: end the session and say so.
             receive do
               {^tag, id} ->
-                _ = instance.adapter.cancel(instance.host, id, :connection)
+                cancel(instance, id, :connection, limits.cancel_grace_ms)
                 {:deadline, unknown_or_timeout(kind)}
             after
               0 -> {:deadline, timeout_error()}
@@ -253,7 +268,7 @@ defmodule MarionetteDB.Executor do
         end
 
       true ->
-        _ = instance.adapter.cancel(instance.host, connection_id, :query)
+        cancel(instance, connection_id, :query, limits.cancel_grace_ms)
 
         case Task.yield(task, limits.cancel_grace_ms) do
           {:ok, result} ->
@@ -264,7 +279,7 @@ defmodule MarionetteDB.Executor do
             {:deadline, unknown_or_timeout(kind)}
 
           nil ->
-            _ = instance.adapter.cancel(instance.host, connection_id, :connection)
+            cancel(instance, connection_id, :connection, limits.cancel_grace_ms)
 
             case Task.shutdown(task, :brutal_kill) do
               {:ok, result} -> result
@@ -272,6 +287,21 @@ defmodule MarionetteDB.Executor do
             end
         end
     end
+  end
+
+  # Asks the host to stop a statement or end a session, waiting at most `ms`
+  # for the canceller, whose connection may be as stuck as the one it cancels.
+  # The canceller also ends itself after `ms`, closing its socket, in case the
+  # caller is killed before it can.
+  defp cancel(instance, connection_id, what, ms) do
+    task =
+      Task.Supervisor.async_nolink(instance.tasks, fn ->
+        {:ok, _} = :timer.kill_after(ms)
+        instance.adapter.cancel(instance.host, connection_id, what)
+      end)
+
+    _ = Task.yield(task, ms) || Task.shutdown(task, :brutal_kill)
+    :ok
   end
 
   defp timeout_error, do: Error.new(:timeout, "the statement exceeded its time limit and was stopped")
@@ -383,16 +413,19 @@ defmodule MarionetteDB.Executor do
     Error.new(category(code, message), prefix <> sanitize(message, name), code)
   end
 
-  defp category(code, _) when code in [1044, 1045, 1142, 1143, 1227, 1370], do: :forbidden
-  defp category(code, _) when code in [1317, 1969, 3024], do: :timeout
-  defp category(code, _) when code in [1205, 1213], do: :conflict
-  defp category(code, _) when code in [201, 1114, 1153], do: :quota_exceeded
-  defp category(code, _) when code in @busy_codes, do: :busy
+  @doc false
+  def category(code, message)
+  def category(code, _) when code in [1044, 1045, 1142, 1143, 1227, 1370], do: :forbidden
+  def category(code, _) when code in [1317, 1969, 3024], do: :timeout
+  # 1412: the tables a transaction was reading were replaced by a migration.
+  def category(code, _) when code in [1205, 1213, 1412], do: :conflict
+  def category(code, _) when code in [201, 1114, 1153], do: :quota_exceeded
+  def category(code, _) when code in @busy_codes, do: :busy
 
-  defp category(1290, message),
+  def category(1290, message),
     do: if(message =~ "max-session-mem-used", do: :quota_exceeded, else: :invalid_sql)
 
-  defp category(_, _), do: :invalid_sql
+  def category(_, _), do: :invalid_sql
 
   @doc false
   # Engine messages name the physical database and account. Agents see neither.
