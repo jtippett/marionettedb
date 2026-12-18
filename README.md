@@ -126,7 +126,7 @@ As a safety net, a migration compares each table's last change time before and a
 |---|---|
 | Calls on the read-write account (the default, also for reads) | Wait up to `busy_wait_ms`, then `:busy`. Nothing was applied, so they are safe to repeat |
 | Calls with `access: :read` | See the old tables until the swap, the new ones after. A read transaction that spans it may get `:conflict` |
-| A long read or an export | Delays the swap; beyond the time limit the migration returns `:busy` and changes nothing |
+| A long read or an export | Delays the swap; beyond the time limit the migration returns `:busy` and changes nothing. An export that a swap reaches before its first read fails with `:conflict` |
 | A second `migrate/4` | Waits for the first, then applies only what is still missing |
 | Suspending, deleting or purging the database | Ends the migration, which returns `:conflict` and changes nothing. Once the call has returned the swap can no longer happen |
 | A dump by an operator (`mariadb-dump --single-transaction`) | Can cross the swap without an error. On MariaDB 12.3.4 a dump that listed the tables before the swap and read them after exited 0 with the new record of applied files and the changed tables, but without the tables the migration added. Do not rely on error 1412: compare the schema and `marionettedb_migrations` before and after each dump, and discard and repeat any dump where they differ |
@@ -195,7 +195,7 @@ admin = MarionetteDB.Admin.Context.new(MyApp.MDB,
 mariadb -h db-a.internal -u root -p --max-allowed-packet=64M new_database < export.sql
 ```
 
-Binary values are written as hex, twice their size. The export result includes `max_statement_bytes`, the largest statement in the dump: `max_allowed_packet` must be at least that on both the client and the target server. The export never suspends the database; if the tenant empties, rebuilds, drops or alters a table while it runs, it fails with `:conflict` and can be run again. An export reads each table through a server cursor, so a table larger than the server-wide temporary-space limit cannot be exported.
+Binary values are written as hex, twice their size. The export result includes `max_statement_bytes`, the largest statement in the dump: `max_allowed_packet` must be at least that on both the client and the target server. The export never suspends the database; if the tenant creates, empties, rebuilds, renames, drops or alters a table while it runs, or a migration swaps in new tables, it fails with `:conflict` and can be run again. An export reads each table through a server cursor, so a table larger than the server-wide temporary-space limit cannot be exported.
 
 ## Storage host requirements
 

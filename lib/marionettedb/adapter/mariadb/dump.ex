@@ -12,9 +12,13 @@ defmodule MarionetteDB.Adapter.MariaDB.Dump do
   # for anything that is not a plain table: nothing is ever left out silently.
   #
   # The whole dump is read inside one consistent snapshot, so it is a single
-  # point in time without stopping the database. If the tenant changes a
-  # table's definition while the dump runs, the server refuses the read and the
-  # export fails; it is not written from a mix of old and new.
+  # point in time without stopping the database. The snapshot covers rows, not
+  # the schema: the list of tables and their definitions are always read as
+  # they are now. So the export notes the schema and the migration record when
+  # it starts, and checks both again after the last row: if the tenant created,
+  # dropped, renamed or altered a table, or a migration swapped its tables in,
+  # while the dump ran, the export fails; it is never written from a mix of old
+  # and new.
 
   alias MarionetteDB.Adapter.MariaDB.Conn
 
@@ -43,38 +47,115 @@ defmodule MarionetteDB.Adapter.MariaDB.Dump do
   def run(conn, name, write) do
     # Session settings of a trusted account: render timestamps in UTC, and let
     # the cursor spill as far as the server-wide temporary-space limit allows.
-
-    # The library's own tables are bookkeeping, not the tenant's data.
-    tables_sql =
-      "SELECT table_name, table_type FROM information_schema.tables " <>
-        "WHERE table_schema = '#{name}' AND table_name NOT IN (#{MarionetteDB.Migrations.reserved_sql()}) " <>
-        "ORDER BY table_name"
-
     with {:ok, _} <- step(Conn.command(conn, "SET SESSION time_zone = '+00:00'"), 0),
          {:ok, _} <- step(Conn.command(conn, "SET SESSION max_tmp_session_space_usage = 0"), 0),
          {:ok, _} <- step(Conn.command(conn, "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"), 0),
+         {:ok, record} <- migrations(conn),
          {:ok, _} <- step(Conn.command(conn, "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"), 0),
-         {:ok, %{rows: listed}} <- step(Conn.command(conn, tables_sql), 0),
-         {:ok, tables} <- plain_tables(listed),
+         {:ok, schema} <- schema(conn, name),
+         {:ok, tables} <- plain_tables(schema),
          :ok <- put(write, @header),
          {:ok, {rows, largest}} <- tables(conn, name, tables, write, {0, 0}),
+         :ok <- same_schema(conn, name, schema),
+         :ok <- same_migrations(conn, record),
          :ok <- put(write, "SET FOREIGN_KEY_CHECKS = 1;\n") do
       {:ok, %{tables: length(tables), rows: rows, max_statement_bytes: largest}}
     end
   end
 
-  defp plain_tables(listed) do
-    case Enum.find(listed, fn [_, type] -> type != "BASE TABLE" end) do
-      nil -> {:ok, Enum.map(listed, &hd/1)}
-      [table, type] -> {:error, %{error: {:unexportable, table, type}, phase: {:statement, 0}}}
+  # Every table of the tenant, with its type and, for a plain table, its
+  # definition. The library's own tables are bookkeeping, not the tenant's data:
+  # the retry-key table may appear under ordinary writes, and the migration
+  # record is checked on its own.
+  defp schema(conn, name) do
+    sql =
+      "SELECT table_name, table_type FROM information_schema.tables " <>
+        "WHERE table_schema = '#{name}' AND table_name NOT IN (#{MarionetteDB.Migrations.reserved_sql()}) " <>
+        "ORDER BY table_name"
+
+    with {:ok, %{rows: listed}} <- step(Conn.run(conn, sql, [], @metadata_limits), 0) do
+      Enum.reduce_while(listed, {:ok, []}, fn
+        [table, "BASE TABLE"], {:ok, acc} ->
+          case definition(conn, table) do
+            {:ok, create} -> {:cont, {:ok, [{table, "BASE TABLE", create} | acc]}}
+            {:error, _} = error -> {:halt, error}
+          end
+
+        [table, type], {:ok, acc} ->
+          {:cont, {:ok, [{table, type, nil} | acc]}}
+      end)
+      |> case do
+        {:ok, acc} -> {:ok, Enum.reverse(acc)}
+        error -> error
+      end
+    end
+  end
+
+  defp plain_tables(schema) do
+    case Enum.find(schema, fn {_, type, _} -> type != "BASE TABLE" end) do
+      nil -> {:ok, Enum.map(schema, fn {table, _, create} -> {table, create} end)}
+      {table, type, _} -> {:error, %{error: {:unexportable, table, type}, phase: {:statement, 0}}}
+    end
+  end
+
+  # Read again after the last row, before the snapshot ends. A table the tenant
+  # created, dropped or renamed, or a definition changed after its rows were
+  # read, would leave a dump that matches no moment of the database.
+  defp same_schema(conn, name, schema) do
+    with {:ok, now} <- schema(conn, name) do
+      if normalize(now) == normalize(schema),
+        do: :ok,
+        else: {:error, %{error: {:schema_changed, :tables}, phase: {:statement, 0}}}
+    end
+  end
+
+  defp normalize(schema),
+    do: Enum.map(schema, fn {table, type, create} -> {table, type, counterless(create)} end)
+
+  # A migration swaps in a whole new set of tables with one RENAME. A snapshot
+  # taken after the copy was rebuilt but before the swap reads the new tables
+  # without error, so a dump that listed its tables before the swap and read
+  # them after it would mix the two, and could leave out a table the migration
+  # added, or carry a change that touched rows only. Every migration that swaps
+  # adds to the record, so a record that differs at the end fails the export.
+  #
+  # The first read is made before the snapshot, as its own statement, so the
+  # export holds no lock on the record while it runs. The last is made through
+  # the snapshot, before it ends: a swap that waits for a table the export has
+  # read lands only after the export has finished, and is not mistaken for one
+  # that came during it. The last read still sees a swap that came earlier: the
+  # record is then the copy's table, whose rows were written before the copy was
+  # rebuilt (CopySwap rebuilds every table of the copy, the record included). A
+  # snapshot older than that rebuild is refused the read (1412, `:conflict`); a
+  # newer one sees the new rows.
+  defp same_migrations(conn, record) do
+    case migrations(conn) do
+      {:ok, ^record} ->
+        :ok
+
+      {:ok, _} ->
+        {:error, %{error: {:schema_changed, MarionetteDB.Migrations.table()}, phase: {:statement, 0}}}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp migrations(conn) do
+    sql = "SELECT position, name, sha256 FROM #{ident(MarionetteDB.Migrations.table())} ORDER BY position"
+
+    case Conn.run(conn, sql, [], @metadata_limits) do
+      {:ok, %{rows: rows}} -> {:ok, rows}
+      # Never migrated.
+      {:error, {:engine, 1146, _}} -> {:ok, nil}
+      {:error, error} -> {:error, %{error: error, phase: {:statement, 0}}}
     end
   end
 
   defp tables(_conn, _name, [], _write, totals), do: {:ok, totals}
 
-  defp tables(conn, name, [table | rest], write, {rows, largest}) do
-    with {:ok, create} <- definition(conn, table),
-         :ok <- put(write, [create, ";\n\n"]),
+  defp tables(conn, name, [{table, create} | rest], write, {rows, largest}) do
+    with :ok <- put(write, [create, ";\n\n"]),
          {:ok, columns} <- columns(conn, name, table),
          {:ok, {count, bytes}} <- data(conn, table, columns, write),
          :ok <- unchanged(conn, table, create),
@@ -88,17 +169,14 @@ defmodule MarionetteDB.Adapter.MariaDB.Dump do
          do: {:ok, create}
   end
 
-  # The snapshot covers rows, not definitions: a column added or dropped in
-  # place after the definition was written would leave a dump whose rows do not
-  # fit its CREATE TABLE. The definition is read again after the rows, and any
-  # difference fails the export. The counter of an AUTO_INCREMENT column moves
-  # with ordinary inserts and is ignored.
+  # A column added or dropped in place after the definition was noted would
+  # leave a dump whose rows do not fit its CREATE TABLE. The definition is read
+  # again after the rows, and any difference fails the export. The counter of an
+  # AUTO_INCREMENT column moves with ordinary inserts and is ignored.
   defp unchanged(conn, table, create) do
-    counter = ~r/ AUTO_INCREMENT=\d+/
-
     case definition(conn, table) do
       {:ok, now} ->
-        if Regex.replace(counter, now, "") == Regex.replace(counter, create, ""),
+        if counterless(now) == counterless(create),
           do: :ok,
           else: {:error, %{error: {:schema_changed, table}, phase: {:statement, 0}}}
 
@@ -106,6 +184,9 @@ defmodule MarionetteDB.Adapter.MariaDB.Dump do
         error
     end
   end
+
+  defp counterless(nil), do: nil
+  defp counterless(create), do: Regex.replace(~r/ AUTO_INCREMENT=\d+/, create, "")
 
   defp columns(conn, name, table) do
     sql =

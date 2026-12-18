@@ -23,6 +23,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- An export whose snapshot began after a migration had rebuilt its copy, but before the swap, could answer `:ok` with the old list of tables read from the new ones: without a table the migration added, and with rows or columns it changed. The export now notes the list of tables, their definitions and the record of applied migrations when it starts, checks them again after its last read, and fails with `:conflict` if any differ. It also fails if the tenant creates or renames a table while it runs.
 - A statement past its time limit returns even when the server does not answer the request to stop it. The request gets `cancel_grace_ms`, and then the statement's connection is closed, which ends its session.
 
 ### Upgrading from 0.2

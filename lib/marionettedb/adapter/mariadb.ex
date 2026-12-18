@@ -788,7 +788,8 @@ defmodule MarionetteDB.Adapter.MariaDB do
   Writes a logical dump of one database through `write`, a function taking
   iodata and returning `:ok` or `{:error, reason}`. The dump names no database,
   so it can be loaded into any empty one. It reads one snapshot and
-  fails if a table's definition changes while it runs.
+  fails if a table is created, dropped, renamed or altered, or a migration
+  swaps in new tables, while it runs.
   """
   @spec export(Host.t(), String.t(), (iodata() -> :ok | {:error, term()}), (non_neg_integer() -> any())) ::
           {:ok, %{tables: non_neg_integer(), rows: non_neg_integer()}} | {:error, failure()}
