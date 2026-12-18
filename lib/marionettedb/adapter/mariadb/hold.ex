@@ -50,6 +50,30 @@ defmodule MarionetteDB.Adapter.MariaDB.Hold do
   @spec begin(Conn.t(), String.t(), non_neg_integer()) :: :ok | {:error, :held | Conn.error()}
   def begin(conn, id, ms), do: get(conn, migration(id), ms)
 
+  @doc """
+  Makes this session the only one migrating the database, ending the session of
+  a migration under way. The lock is free only once that session has ended, so
+  whatever it was doing has then been done or undone. Gives up at `deadline`
+  (monotonic ms).
+  """
+  @spec take_over(Conn.t(), String.t(), integer()) :: :ok | {:error, :held | Conn.error()}
+  def take_over(conn, id, deadline) do
+    lock = migration(id)
+
+    with {:error, :held} <- get(conn, lock, 0),
+         {:ok, %{rows: [[holder]]}} <- Conn.command(conn, "SELECT IS_USED_LOCK('#{lock}')") do
+      # It may have ended by itself meanwhile (1094). A migration that started
+      # since is killed on the next round.
+      if holder, do: Conn.command(conn, "KILL CONNECTION #{holder}")
+      left = deadline - System.monotonic_time(:millisecond)
+
+      case get(conn, lock, min(max(left, 0), 1_000)) do
+        {:error, :held} when left > 1_000 -> take_over(conn, id, deadline)
+        other -> other
+      end
+    end
+  end
+
   @doc "Takes every slot, waiting for the writers that hold them until `deadline` (monotonic ms)."
   @spec close(Conn.t(), String.t(), integer()) :: :ok | {:error, :held | Conn.error()}
   def close(conn, id, deadline) do

@@ -319,7 +319,9 @@ defmodule MarionetteDB do
   tables until the swap and the new ones after it; a read transaction that spans
   the swap may get `:conflict`. A second `migrate/4` waits for the first and then
   applies only what is still missing. A read or export that runs for long delays
-  the swap, and past the time limit makes the call return `:busy`.
+  the swap, and past the time limit makes the call return `:busy`. Suspending,
+  deleting or purging the database ends the migration, which then returns
+  `:conflict`; once that call has returned, the swap can no longer happen.
 
   The hold belongs to one session on the server. If this node dies, the server
   ends it and writes go on, with nothing changed.

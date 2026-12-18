@@ -300,6 +300,70 @@ defmodule MarionetteDB.MigrateFaultTest do
     end
   end
 
+  # The swap is made and its answer lost. The session that settles it takes the
+  # migration lock, and then the server goes silent.
+  defmodule SilentSettle do
+    alias MarionetteDB.Adapter.MariaDB
+
+    def migrate({host, _, _}, name, plan, ready, options, connected) do
+      {:ok, [_], _} = MariaDB.migrate(host, name, plan, ready, options, connected)
+      {:error, %{phase: :swap, error: {:network, :closed}}}
+    end
+
+    def settle_migration({_, silenced, test}, name, wait, connected) do
+      MariaDB.settle_migration(silenced, name, wait, fn id ->
+        send(test, {:settling, id})
+        connected.(id)
+      end)
+    end
+
+    def cancel({host, _, _}, id, what), do: MariaDB.cancel(host, id, what)
+  end
+
+  # The settling connection's record that asks for the migration lock, after
+  # three for the login and one for the session's settings. The test checks the
+  # silent session does hold the lock.
+  @lock_record 5
+
+  test "the settling session goes silent holding the migration lock: the call ends, and the lock with it",
+       c do
+    files = next_file(c.files)
+    {file, _} = List.last(files)
+    node = Instance.fetch!(VDB.MigrateFault)
+    host = {Instance.fetch!(VDB.Test).host, node.host, self()}
+    instance = %{node | adapter: SilentSettle, host: host}
+    {:ok, parsed} = MarionetteDB.Migrations.parse(files, node.policy)
+    limits = %{timeout_ms: 10_000, cancel_grace_ms: 300, max_rows: 100, max_result_bytes: 4096}
+    FaultProxy.arm(c.proxy, {:blackhole, @lock_record})
+
+    task =
+      Task.async(fn ->
+        MarionetteDB.Migrator.run(instance, record(VDB.Test, c.db), parsed, [file], limits)
+      end)
+
+    started = System.monotonic_time(:millisecond)
+    # The silent session holds the lock, so nobody else may migrate meanwhile.
+    assert_receive {:settling, silent}, 15_000
+    wait_for(fn -> holder(c.name) == silent end)
+    more = next_file(files)
+    assert {:error, %Error{category: :busy}} = MarionetteDB.migrate(c.db, c.good, more, timeout: 1_000)
+
+    assert {:error, %Error{category: :outcome_unknown}} = Task.await(task, 30_000)
+    assert System.monotonic_time(:millisecond) - started < 15_000
+    assert_receive {:fault_proxy, :records, @lock_record}, 5_000
+    assert holder(c.name) == nil
+    refute one!("SELECT COUNT(*) FROM information_schema.processlist WHERE ID = #{silent}") == 1
+
+    # The swap was made; the next call finds it so at once.
+    assert applied?(c, file)
+    assert {:ok, %{applied: []}} = MarionetteDB.migrate(c.db, c.good, files)
+    assert effects(c, file) == {1, 1}
+    # And nothing is left holding it.
+    {last, _} = List.last(more)
+    assert {:ok, %{applied: [^last]}} = MarionetteDB.migrate(c.db, c.good, more)
+    assert leftovers(c.name) == []
+  end
+
   test "the file's own session is killed: nothing changes", c do
     files = c.files ++ [{"0001", slow()}]
     task = Task.async(fn -> MarionetteDB.migrate(c.db, c.good, files) end)

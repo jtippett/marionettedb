@@ -128,6 +128,7 @@ As a safety net, a migration compares each table's last change time before and a
 | Calls with `access: :read` | See the old tables until the swap, the new ones after. A read transaction that spans it may get `:conflict` |
 | A long read or an export | Delays the swap; beyond the time limit the migration returns `:busy` and changes nothing |
 | A second `migrate/4` | Waits for the first, then applies only what is still missing |
+| Suspending, deleting or purging the database | Ends the migration, which returns `:conflict` and changes nothing. Once the call has returned the swap can no longer happen |
 | A dump by an operator (`mariadb-dump --single-transaction`) | If its snapshot is older than the swap it fails with error 1412, "Table definition has changed", and must be run again |
 | Time | Grows with the amount of data, since every row is written twice (about 1.6 s for 200,000 rows of 500 bytes on a laptop). `migration_timeout_ms` (60 s) limits migration work. Rollback can hold writers longer and checking the outcome can delay the answer |
 | A node that lost power in the middle of a write | The server may keep its session, and with it the one write connection and the hold, until `wait_timeout`. Suspending and resuming the database ends it |

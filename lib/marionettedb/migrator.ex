@@ -7,12 +7,16 @@ defmodule MarionetteDB.Migrator do
   # means "nothing changed". When the answer to that statement is lost, or the task
   # dies, the record inside the database settles it: it was written into the copy,
   # so it is there if and only if the copy was swapped in.
+  #
+  # A suspension or deletion ends a migration under way by ending its session,
+  # which reaches here as a lost connection and is settled the same way.
 
   alias MarionetteDB.{Admission, Error, Executor, Instance, Migrations, Policy}
   alias MarionetteDB.Registry.Record
 
   # On top of the migration's own limit, so that it normally stops by itself.
   @margin_ms 3_000
+  # How long settling waits for the migration lock. It is given the margin as well.
   @settle_ms 10_000
 
   @spec run(Instance.t(), Record.t(), [Migrations.file()], [String.t()], map()) ::
@@ -53,9 +57,9 @@ defmodule MarionetteDB.Migrator do
     {result, held_ms} =
       case outcome do
         {:ok, applied, %{held_ms: held_ms}} -> {{:ok, applied}, held_ms}
-        {:error, failure} -> {failed(instance, record, files, expected, failure), nil}
-        {:deadline, _} -> {settle(instance, name, files, expected, unknown(), timeout()), nil}
-        :crashed -> {settle(instance, name, files, expected, unknown(), crashed()), nil}
+        {:error, failure} -> {failed(instance, record, files, expected, failure, limits), nil}
+        {:deadline, _} -> {settle(instance, record, files, expected, limits, unknown(), timeout()), nil}
+        :crashed -> {settle(instance, record, files, expected, limits, unknown(), crashed()), nil}
       end
 
     :telemetry.execute(
@@ -94,16 +98,16 @@ defmodule MarionetteDB.Migrator do
 
   # ---- settling ----------------------------------------------------------
 
-  defp failed(instance, record, files, expected, %{phase: :swap} = failure) do
-    settle(instance, record.physical_name, files, expected, unknown(), describe(failure, instance, record))
+  defp failed(instance, record, files, expected, %{phase: :swap} = failure, limits) do
+    settle(instance, record, files, expected, limits, unknown(), describe(failure, instance, record))
   end
 
-  defp failed(instance, record, files, expected, failure) do
+  defp failed(instance, record, files, expected, failure, limits) do
     error = describe(failure, instance, record)
 
     # A lost connection leaves the copies behind; settling also clears them away.
     if lost?(failure.error),
-      do: settle(instance, record.physical_name, files, expected, error, error),
+      do: settle(instance, record, files, expected, limits, error, error),
       else: {:error, error}
   end
 
@@ -112,9 +116,16 @@ defmodule MarionetteDB.Migrator do
   defp lost?(_), do: false
 
   # Once the migration lock is ours the old session is gone, so what the record
-  # says now is final. `unsettled` is the answer if it cannot be read.
-  defp settle(instance, name, files, expected, unsettled, not_applied) do
-    case instance.adapter.settle_migration(instance.host, name, @settle_ms) do
+  # says now is final. `unsettled` is the answer if it cannot be read in time:
+  # a session that goes silent is ended, and the lock it holds with it.
+  defp settle(instance, record, files, expected, limits, unsettled, not_applied) do
+    limits = %{limits | timeout_ms: @settle_ms + @margin_ms}
+
+    case Executor.run_change(
+           instance,
+           limits,
+           &instance.adapter.settle_migration(instance.host, record.physical_name, @settle_ms, &1)
+         ) do
       {:ok, applied} ->
         # Another publisher may have appended more files before we got the
         # lock back. Only the names and hashes from this request matter here.
@@ -122,10 +133,18 @@ defmodule MarionetteDB.Migrator do
 
         if Enum.all?(files, fn file -> hashes[file.name] == file.hash end),
           do: {:ok, expected},
-          else: {:error, not_applied}
+          else: {:error, stopped(instance, record, not_applied)}
 
-      {:error, _} ->
+      _ ->
         {:error, unsettled}
+    end
+  end
+
+  # Not applied. If the database was suspended or deleted meanwhile, that is what ended it.
+  defp stopped(instance, record, error) do
+    case ready(instance, record.id) do
+      {:error, %Error{category: :conflict} = conflict} -> conflict
+      _ -> error
     end
   end
 

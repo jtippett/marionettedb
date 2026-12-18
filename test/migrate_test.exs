@@ -71,9 +71,9 @@ defmodule MarionetteDB.MigrateTest do
       {:error, %{phase: :swap, error: {:network, :closed}}}
     end
 
-    def settle_migration({host, next}, name, wait) do
+    def settle_migration({host, next}, name, wait, connected) do
       next.()
-      MariaDB.settle_migration(host, name, wait)
+      MariaDB.settle_migration(host, name, wait, connected)
     end
   end
 
@@ -100,6 +100,61 @@ defmodule MarionetteDB.MigrateTest do
 
     assert {:error, %Error{details: %{reason: :changed}}} =
              migrate(c, first ++ [{"2", "INSERT INTO t VALUES (99)"}] ++ [List.last(third)])
+  end
+
+  describe "a swap waiting behind a reader" do
+    # A reader's transaction keeps the RENAME of the swap waiting. The database is
+    # suspended or deleted meanwhile, and only then does the reader finish: the
+    # swap must not happen after the call that suspended or deleted it returned.
+    defp swap_queued_behind_reader(c, stop) do
+      {:ok, _} = migrate(c, [@init])
+      before = state(c)
+      {:ok, reader} = Conn.connect(MarionetteDB.Host.new(host_opts()), "root", "test-root", nil)
+      {:ok, _} = Conn.command(reader, "START TRANSACTION")
+      {:ok, _} = Conn.command(reader, "SELECT * FROM `#{c.name}`.notes")
+
+      task =
+        Task.async(fn ->
+          migrate(c, [@init, {"migrations/2.sql", "INSERT INTO notes (body) VALUES ('b')"}])
+        end)
+
+      wait_for(fn ->
+        one!(
+          "SELECT COUNT(*) FROM information_schema.processlist " <>
+            "WHERE STATE = 'Waiting for table metadata lock' AND INFO LIKE '%RENAME TABLE%#{c.name}%'"
+        ) == 1
+      end)
+
+      assert {:ok, _} = stop.()
+      {:ok, _} = Conn.command(reader, "COMMIT")
+      Conn.close(reader)
+
+      assert {:error, %Error{category: :conflict}} = Task.await(task, 60_000)
+      assert leftovers(c.name) == []
+      before
+    end
+
+    test "is never made once suspend has returned", c do
+      before = swap_queued_behind_reader(c, fn -> Admin.suspend(c.admin, c.db.id) end)
+      assert state(c) == before
+      assert {:error, {:engine, 4151, _}} = direct(VDB.Test, c.db)
+
+      {:ok, _} = Admin.resume(c.admin, c.db.id)
+      assert names(c) == ["migrations/0001_init.sql"]
+      assert {:ok, %{applied: ["migrations/2.sql"]}} = migrate(c, [@init, {"migrations/2.sql", "SELECT 1"}])
+    end
+
+    test "is never made once delete has returned", c do
+      before =
+        swap_queued_behind_reader(c, fn ->
+          Admin.delete(c.admin, c.db.id, confirmation: "main", retention_ms: 60_000)
+        end)
+
+      assert state(c) == before
+      {:ok, _} = Admin.restore(c.admin, c.db.id)
+      {:ok, _} = Admin.resume(c.admin, c.db.id)
+      assert names(c) == ["migrations/0001_init.sql"]
+    end
   end
 
   describe "applying files" do

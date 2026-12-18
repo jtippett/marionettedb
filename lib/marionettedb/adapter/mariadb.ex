@@ -237,23 +237,23 @@ defmodule MarionetteDB.Adapter.MariaDB do
   end
 
   @doc """
-  Refuses new logins to both accounts and ends every open session. Takes effect
-  for all gateway nodes.
+  Refuses new logins to both accounts and ends every open session, and any
+  migration under way. Takes effect for all gateway nodes.
   """
-  @spec lock(Host.t(), String.t()) :: :ok | {:error, Conn.error()}
+  @spec lock(Host.t(), String.t()) :: :ok | {:error, :held | Conn.error()}
   def lock(%Host{} = host, name) do
     check_name!(host, name)
 
-    with_service(
-      host,
-      :provisioner,
-      &run_all(&1, [
-        "ALTER USER #{account(host, name, :write)} ACCOUNT LOCK",
-        "ALTER USER IF EXISTS #{account(host, name, :read)} ACCOUNT LOCK",
-        "KILL USER '#{name}'",
-        "KILL USER '#{Credentials.account_name(name, :read)}'"
-      ])
-    )
+    with_service(host, :provisioner, fn conn ->
+      with {:ok, _} <- CopySwap.stop(host, conn, name),
+           do:
+             run_all(conn, [
+               "ALTER USER #{account(host, name, :write)} ACCOUNT LOCK",
+               "ALTER USER IF EXISTS #{account(host, name, :read)} ACCOUNT LOCK",
+               "KILL USER '#{name}'",
+               "KILL USER '#{Credentials.account_name(name, :read)}'"
+             ])
+    end)
   end
 
   @spec unlock(Host.t(), String.t()) :: :ok | {:error, Conn.error()}
@@ -270,23 +270,22 @@ defmodule MarionetteDB.Adapter.MariaDB do
     )
   end
 
-  @spec drop(Host.t(), String.t()) :: :ok | {:error, Conn.error()}
+  @spec drop(Host.t(), String.t()) :: :ok | {:error, :held | Conn.error()}
   def drop(%Host{} = host, name) do
     check_name!(host, name)
 
     with_service(host, :provisioner, fn conn ->
-      # A locked account's sessions are already gone; kill again in case of a retry after unlock.
-      kill(conn, name)
+      # A copy left by an interrupted migration holds the same data; stopping clears it too.
+      with {:ok, _} <- CopySwap.stop(host, conn, name) do
+        # A locked account's sessions are already gone; kill again in case of a retry after unlock.
+        kill(conn, name)
 
-      with :ok <-
-             run_all(conn, [
-               "DROP DATABASE IF EXISTS `#{name}`",
-               "DROP USER IF EXISTS #{account(host, name, :write)}",
-               "DROP USER IF EXISTS #{account(host, name, :read)}"
-             ]),
-           # A copy left by an interrupted migration holds the same data.
-           {:ok, _} <- CopySwap.clear(host, conn, Hold.id(name)),
-           do: :ok
+        run_all(conn, [
+          "DROP DATABASE IF EXISTS `#{name}`",
+          "DROP USER IF EXISTS #{account(host, name, :write)}",
+          "DROP USER IF EXISTS #{account(host, name, :read)}"
+        ])
+      end
     end)
   end
 
@@ -820,10 +819,13 @@ defmodule MarionetteDB.Adapter.MariaDB do
     CopySwap.run(host, name, plan, ready, options, on_connected)
   end
 
-  @doc "Waits for a migration whose answer was lost to end, and returns what is applied."
-  def settle_migration(%Host{} = host, name, wait_ms) do
+  @doc """
+  Waits for a migration whose answer was lost to end, and returns what is
+  applied. `on_connected` receives the server connection id, so the caller can end it.
+  """
+  def settle_migration(%Host{} = host, name, wait_ms, on_connected) do
     check_name!(host, name)
-    CopySwap.settle(host, name, wait_ms)
+    CopySwap.settle(host, name, wait_ms, on_connected)
   end
 
   @doc "Removes what an interrupted migration left, by an id from `inventory/1`."

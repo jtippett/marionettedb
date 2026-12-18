@@ -28,6 +28,8 @@ defmodule MarionetteDB.Adapter.MariaDB.CopySwap do
   # A reader may be using a table. New readers queue behind a waiting RENAME, so
   # it gives up after this long, lets them through and tries again.
   @rename_wait_s 5
+  # How long a suspension or deletion waits for a migration it ended to be gone.
+  @stop_ms 10_000
 
   @type failure :: %{error: term(), phase: :prepare | {:file, String.t(), pos_integer()} | :swap}
 
@@ -121,7 +123,7 @@ defmodule MarionetteDB.Adapter.MariaDB.CopySwap do
   """
   @spec sweep(Host.t(), String.t()) :: {:ok, non_neg_integer()} | :in_use | {:error, Conn.error()}
   def sweep(%Host{} = host, id) do
-    alone(host, id, 0, &clear(host, &1, id))
+    alone(host, id, 0, fn _ -> :ok end, &clear(host, &1, id))
     |> case do
       {:error, :held} -> :in_use
       other -> other
@@ -131,21 +133,24 @@ defmodule MarionetteDB.Adapter.MariaDB.CopySwap do
   @doc """
   Waits for any migration of the database to end, clears up after it, and
   returns what is applied. This settles a migration whose answer was lost.
+  `on_connected` receives the server connection id, so the caller can end it.
   """
-  @spec settle(Host.t(), String.t(), non_neg_integer()) ::
+  @spec settle(Host.t(), String.t(), non_neg_integer(), (non_neg_integer() -> any())) ::
           {:ok, [Migrations.applied()]} | {:error, term()}
-  def settle(%Host{} = host, name, wait_ms) do
+  def settle(%Host{} = host, name, wait_ms, on_connected) do
     id = Hold.id(name)
 
-    alone(host, id, wait_ms, fn conn ->
+    alone(host, id, wait_ms, on_connected, fn conn ->
       _ = clear(host, conn, id)
       applied(conn, name)
     end)
   end
 
   # Runs `fun` on a connection that is the only one migrating the database.
-  defp alone(host, id, wait_ms, fun) do
+  defp alone(host, id, wait_ms, on_connected, fun) do
     with {:ok, conn} <- connect(host) do
+      on_connected.(Conn.connection_id(conn))
+
       try do
         with :ok <- all(conn, ["SET SESSION lock_wait_timeout = 10"]),
              :ok <- Hold.begin(conn, id, wait_ms),
@@ -154,6 +159,20 @@ defmodule MarionetteDB.Adapter.MariaDB.CopySwap do
         Conn.close(conn)
       end
     end
+  end
+
+  @doc """
+  Ends a migration of the database that is under way, clears up after it, and
+  keeps any other from starting for as long as `conn` lives. A suspension or a
+  deletion does this before it locks or drops the database: a swap that is
+  waiting (for a reader, say) is then never made after it returns.
+  """
+  @spec stop(Host.t(), Conn.t(), String.t()) :: {:ok, non_neg_integer()} | {:error, :held | Conn.error()}
+  def stop(%Host{} = host, conn, name) do
+    id = Hold.id(name)
+
+    with :ok <- Hold.take_over(conn, id, System.monotonic_time(:millisecond) + @stop_ms),
+         do: clear(host, conn, id)
   end
 
   @doc """
