@@ -129,7 +129,7 @@ As a safety net, a migration compares each table's last change time before and a
 | A long read or an export | Delays the swap; beyond the time limit the migration returns `:busy` and changes nothing |
 | A second `migrate/4` | Waits for the first, then applies only what is still missing |
 | Suspending, deleting or purging the database | Ends the migration, which returns `:conflict` and changes nothing. Once the call has returned the swap can no longer happen |
-| A dump by an operator (`mariadb-dump --single-transaction`) | If its snapshot is older than the swap it fails with error 1412, "Table definition has changed", and must be run again |
+| A dump by an operator (`mariadb-dump --single-transaction`) | Can cross the swap without an error. On MariaDB 12.3.4 a dump that listed the tables before the swap and read them after exited 0 with the new record of applied files and the changed tables, but without the tables the migration added. Do not rely on error 1412: compare the schema and `marionettedb_migrations` before and after each dump, and discard and repeat any dump where they differ |
 | Time | Grows with the amount of data, since every row is written twice (about 1.6 s for 200,000 rows of 500 bytes on a laptop). `migration_timeout_ms` (60 s) limits migration work. Rollback can hold writers longer and checking the outcome can delay the answer |
 | A node that lost power in the middle of a write | The server may keep its session, and with it the one write connection and the hold, until `wait_timeout`. Suspending and resuming the database ends it |
 | Space | The server briefly holds two copies, and the size quota does not count the second |

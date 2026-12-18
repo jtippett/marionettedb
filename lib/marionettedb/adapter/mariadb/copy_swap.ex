@@ -368,12 +368,14 @@ defmodule MarionetteDB.Adapter.MariaDB.CopySwap do
     end
   end
 
-  # A transaction that took its snapshot (an export, an operator's dump) after a
-  # copy was created but before its rows were committed would find that table in
-  # place after the swap, and empty, with no error. The server refuses to read a
-  # table through a snapshot older than its last rebuild (1412). So every table is
-  # rebuilt after its last change: an older snapshot gets that error, and a newer
-  # one sees all the rows.
+  # A transaction that took its snapshot (an export) after a copy was created but
+  # before its rows were committed would find that table in place after the swap,
+  # and empty, with no error. The server refuses to read a table through a
+  # snapshot older than its last rebuild (1412). So every table is rebuilt after
+  # its last change: an older snapshot gets that error, and a newer one sees all
+  # the rows. This does not make an operator's `mariadb-dump --single-transaction`
+  # safe: on MariaDB 12.3.4 one that listed the tables before the swap and read
+  # them after exited 0, without the tables the migration added (see the README).
   defp rebuild(%{conn: conn, copy: copy} = run, table) do
     with :ok <- in_time(run), do: Conn.command(conn, "ALTER TABLE `#{copy}`.#{ident(table)} FORCE")
   end
