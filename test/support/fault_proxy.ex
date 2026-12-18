@@ -15,6 +15,7 @@ defmodule MarionetteDB.TestSupport.FaultProxy do
     * `{:blackhole, k}` - deliver the k-th record, then go silent in both
       directions without closing anything. Reports `{:fault_proxy, :records, n}`
       as `:count` does, so `n == k` says the silence began.
+    * `{:silence, k}` - as `{:blackhole, k}`, but the k-th record is never delivered.
 
   `arm/3` queues a rule for the connection opened after `skip` others.
   `refuse/2` makes the proxy close every new connection at once, as a host that is down.
@@ -79,7 +80,10 @@ defmodule MarionetteDB.TestSupport.FaultProxy do
     {:ok, server} = :gen_tcp.connect(~c"127.0.0.1", upstream_port, [:binary, active: false])
     back = spawn_link(fn -> pump(server, client) end)
     records = forward(client, server, back, rule, :plain, <<>>, 0)
-    if rule == :count or match?({:blackhole, _}, rule), do: send(owner, {:fault_proxy, :records, records})
+
+    if rule == :count or match?({silent, _} when silent in [:blackhole, :silence], rule),
+      do: send(owner, {:fault_proxy, :records, records})
+
     :gen_tcp.close(server)
     :gen_tcp.close(client)
   end
@@ -121,6 +125,11 @@ defmodule MarionetteDB.TestSupport.FaultProxy do
 
           {true, {:blackhole, k}} when k == records ->
             :ok = :gen_tcp.send(server, record)
+            stop(back)
+            swallow(client)
+            records
+
+          {true, {:silence, k}} when k == records ->
             stop(back)
             swallow(client)
             records

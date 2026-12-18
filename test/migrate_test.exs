@@ -157,6 +157,43 @@ defmodule MarionetteDB.MigrateTest do
     end
   end
 
+  describe "suspensions at the same time" do
+    # Each one ends any migration under way, and none ends another.
+    defp suspend_together(c, n) do
+      1..n
+      |> Enum.map(fn _ -> Task.async(fn -> Admin.suspend(c.admin, c.db.id) end) end)
+      |> Task.await_many(30_000)
+    end
+
+    test "all succeed on a database already suspended", c do
+      {:ok, _} = Admin.suspend(c.admin, c.db.id)
+
+      for trial <- 1..12 do
+        results = suspend_together(c, 3)
+        assert Enum.all?(results, &match?({:ok, _}, &1)), "trial #{trial}: #{inspect(results)}"
+      end
+
+      assert {:error, {:engine, 4151, _}} = direct(VDB.Test, c.db)
+    end
+
+    test "all succeed while a migration runs, which they end", c do
+      {:ok, _} = migrate(c, [@init, {"n1", numbers()}])
+
+      for trial <- 1..3 do
+        task = Task.async(fn -> migrate(c, [@init, {"n1", numbers()}, {"n2", slow()}]) end)
+        wait_for(fn -> running_file(c.name) end)
+        results = suspend_together(c, 3)
+        assert Enum.all?(results, &match?({:ok, _}, &1)), "trial #{trial}: #{inspect(results)}"
+        # Its settling is waited for, not ended, so it can say what ended it.
+        assert {:error, %Error{category: :conflict}} = Task.await(task, 60_000)
+        assert {:error, {:engine, 4151, _}} = direct(VDB.Test, c.db)
+        assert leftovers(c.name) == []
+        {:ok, _} = Admin.resume(c.admin, c.db.id)
+        assert names(c) == ["migrations/0001_init.sql", "n1"]
+      end
+    end
+  end
+
   describe "applying files" do
     test "runs new ones in order, records them, and runs nothing twice", c do
       second = {"migrations/0002_more.sql", "ALTER TABLE notes ADD n INT NOT NULL DEFAULT 7; -- done\n"}

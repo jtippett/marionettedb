@@ -51,7 +51,7 @@ defmodule MarionetteDB.Adapter.MariaDB.CopySwap do
 
       try do
         with :ok <- prepare(settings(run)),
-             :ok <- prepare(Hold.begin(conn, run.id, left(run))),
+             :ok <- prepare(Hold.run(conn, run.id, left(run))),
              {:ok, _} <- prepare(clear(host, conn, run.id)),
              {:ok, applied} <- prepare(applied(conn, name)),
              {:ok, pending} <- prepare(plan.(applied)) do
@@ -165,7 +165,8 @@ defmodule MarionetteDB.Adapter.MariaDB.CopySwap do
   Ends a migration of the database that is under way, clears up after it, and
   keeps any other from starting for as long as `conn` lives. A suspension or a
   deletion does this before it locks or drops the database: a swap that is
-  waiting (for a reader, say) is then never made after it returns.
+  waiting (for a reader, say) is then never made after it returns. Another
+  suspension or deletion, or a migration being settled, is waited for instead.
   """
   @spec stop(Host.t(), Conn.t(), String.t()) :: {:ok, non_neg_integer()} | {:error, :held | Conn.error()}
   def stop(%Host{} = host, conn, name) do

@@ -5,7 +5,10 @@ defmodule MarionetteDB.Executor do
   # The work happens in a supervised task that owns the connection. The caller
   # waits for it. On deadline the caller asks the storage host to stop the
   # statement, gives the task a moment to report what the server said, and only
-  # then kills the session. What is reported depends on what is actually known:
+  # then kills the session and the task. The canceller's own connection can hang
+  # as well, so every request to it gets the same moment and no more: killing
+  # the task closes its socket, and the server ends a session whose client has
+  # gone. What is reported depends on what is actually known:
   #
   #   * the server confirmed the statement was interrupted  -> :timeout
   #   * a read lost its connection                          -> :timeout / :unavailable
@@ -181,7 +184,7 @@ defmodule MarionetteDB.Executor do
 
     task =
       Task.Supervisor.async_nolink(instance.tasks, fn ->
-        watcher = watch(instance, caller, self())
+        watcher = watch(instance, caller, self(), limits.cancel_grace_ms)
 
         fun.(fn connection_id ->
           send(watcher, {:connected, connection_id})
@@ -203,25 +206,25 @@ defmodule MarionetteDB.Executor do
   # The caller enforces the deadline. If the caller itself is killed, nobody
   # would: this process ends the worker and its server session instead of
   # leaving the statement to run to the account's own time limit.
-  defp watch(instance, caller, worker) do
+  defp watch(instance, caller, worker, grace_ms) do
     spawn(fn ->
       caller_ref = Process.monitor(caller)
       worker_ref = Process.monitor(worker)
-      watching(instance, worker, caller_ref, worker_ref, nil)
+      watching(instance, worker, caller_ref, worker_ref, grace_ms, nil)
     end)
   end
 
-  defp watching(instance, worker, caller_ref, worker_ref, connection_id) do
+  defp watching(instance, worker, caller_ref, worker_ref, grace_ms, connection_id) do
     receive do
       {:connected, id} ->
-        watching(instance, worker, caller_ref, worker_ref, id)
+        watching(instance, worker, caller_ref, worker_ref, grace_ms, id)
 
       {:DOWN, ^worker_ref, _, _, _} ->
         :ok
 
       {:DOWN, ^caller_ref, _, _, _} ->
         Process.exit(worker, :kill)
-        if connection_id, do: instance.adapter.cancel(instance.host, connection_id, :connection)
+        if connection_id, do: cancel(instance, connection_id, :connection, grace_ms)
         :telemetry.execute([:marionettedb, :execute, :orphaned], %{count: 1}, %{instance: instance.name})
     end
   end
@@ -257,7 +260,7 @@ defmodule MarionetteDB.Executor do
             # did, a statement may have been sent: end the session and say so.
             receive do
               {^tag, id} ->
-                _ = instance.adapter.cancel(instance.host, id, :connection)
+                cancel(instance, id, :connection, limits.cancel_grace_ms)
                 {:deadline, unknown_or_timeout(kind)}
             after
               0 -> {:deadline, timeout_error()}
@@ -265,7 +268,7 @@ defmodule MarionetteDB.Executor do
         end
 
       true ->
-        _ = instance.adapter.cancel(instance.host, connection_id, :query)
+        cancel(instance, connection_id, :query, limits.cancel_grace_ms)
 
         case Task.yield(task, limits.cancel_grace_ms) do
           {:ok, result} ->
@@ -276,7 +279,7 @@ defmodule MarionetteDB.Executor do
             {:deadline, unknown_or_timeout(kind)}
 
           nil ->
-            _ = instance.adapter.cancel(instance.host, connection_id, :connection)
+            cancel(instance, connection_id, :connection, limits.cancel_grace_ms)
 
             case Task.shutdown(task, :brutal_kill) do
               {:ok, result} -> result
@@ -284,6 +287,18 @@ defmodule MarionetteDB.Executor do
             end
         end
     end
+  end
+
+  # Asks the host to stop a statement or end a session, waiting at most `ms`
+  # for the canceller, whose connection may be as stuck as the one it cancels.
+  defp cancel(instance, connection_id, what, ms) do
+    task =
+      Task.Supervisor.async_nolink(instance.tasks, fn ->
+        instance.adapter.cancel(instance.host, connection_id, what)
+      end)
+
+    _ = Task.yield(task, ms) || Task.shutdown(task, :brutal_kill)
+    :ok
   end
 
   defp timeout_error, do: Error.new(:timeout, "the statement exceeded its time limit and was stopped")

@@ -10,7 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `MarionetteDB.migrate/4` applies a list of SQL migration files in order of their names, all or nothing: the files run on a copy of the database, which one atomic `RENAME TABLE` puts in place. Applied files are recorded by name and SHA-256 inside the database, and a changed, missing or out-of-order file is refused. `MarionetteDB.migrations/2` lists them.
 - A write hold on the database server, shared by all gateway nodes, that keeps writes from being lost while a migration runs. It ends with the session that holds it.
-- Suspending, deleting or purging a database ends a migration of it that is under way, so no swap happens after that call returns.
+- Suspending, deleting or purging a database ends a migration of it that is under way, so no swap happens after that call returns. Two such calls at once take turns.
 - Policy options `migration_timeout_ms` (60 seconds) and `max_migration_bytes` (1 MiB).
 - `MarionetteDB.Error` has `details`, which names the file at fault when a migration is refused.
 - Reconciler finding `:migration_leftover`, and telemetry event `[:marionettedb, :migrate, :stop]`.
@@ -20,6 +20,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Every session on a read-write account takes a server lock before its first statement, which costs one round trip. At most 64 such sessions per database can be open at once.
 - Tenant SQL may not name the table `marionettedb_migrations`.
 - MariaDB error 1412 (a table was replaced during a read transaction) is reported as `:conflict` instead of `:invalid_sql`.
+
+### Fixed
+
+- A statement past its time limit returns even when the server does not answer the request to stop it. The request gets `cancel_grace_ms`, and then the statement's connection is closed, which ends its session.
 
 ### Upgrading from 0.2
 

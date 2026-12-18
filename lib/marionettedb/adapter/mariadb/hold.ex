@@ -18,6 +18,11 @@ defmodule MarionetteDB.Adapter.MariaDB.Hold do
   # The lock binds sessions that ask for it, which is every session this
   # library opens on a read-write account. Tenant SQL cannot name these
   # functions (see MarionetteDB.Filter).
+  #
+  # The migration lock is held by a migration, and also by the session settling
+  # one, clearing up after one, or suspending or deleting the database. Only the
+  # migration's own session can make a swap, so only it may be ended by another;
+  # it alone also holds the runner lock, which says so.
 
   alias MarionetteDB.Adapter.MariaDB.Conn
 
@@ -28,6 +33,7 @@ defmodule MarionetteDB.Adapter.MariaDB.Hold do
 
   defp slot(id, n), do: "marionettedb:#{id}:#{n}"
   defp migration(id), do: "marionettedb:#{id}:migration"
+  defp runner(id), do: "marionettedb:#{id}:runner"
 
   @doc "Takes one slot for a session of the read-write account, without waiting."
   @spec enter(Conn.t(), String.t()) :: :ok | {:error, :held | Conn.error()}
@@ -50,18 +56,26 @@ defmodule MarionetteDB.Adapter.MariaDB.Hold do
   @spec begin(Conn.t(), String.t(), non_neg_integer()) :: :ok | {:error, :held | Conn.error()}
   def begin(conn, id, ms), do: get(conn, migration(id), ms)
 
+  @doc "As `begin/3`, for the session that runs a migration and so may be ended by `take_over/3`."
+  @spec run(Conn.t(), String.t(), non_neg_integer()) :: :ok | {:error, :held | Conn.error()}
+  def run(conn, id, ms) do
+    # Its last holder held the migration lock too, and has gone or is going.
+    with :ok <- begin(conn, id, ms), do: get(conn, runner(id), ms)
+  end
+
   @doc """
   Makes this session the only one migrating the database, ending the session of
   a migration under way. The lock is free only once that session has ended, so
-  whatever it was doing has then been done or undone. Gives up at `deadline`
-  (monotonic ms).
+  whatever it was doing has then been done or undone. Any other holder (one
+  settling or clearing up, another suspension or deletion) is waited for. Gives
+  up at `deadline` (monotonic ms).
   """
   @spec take_over(Conn.t(), String.t(), integer()) :: :ok | {:error, :held | Conn.error()}
   def take_over(conn, id, deadline) do
     lock = migration(id)
 
     with {:error, :held} <- get(conn, lock, 0),
-         {:ok, %{rows: [[holder]]}} <- Conn.command(conn, "SELECT IS_USED_LOCK('#{lock}')") do
+         {:ok, %{rows: [[holder]]}} <- Conn.command(conn, "SELECT IS_USED_LOCK('#{runner(id)}')") do
       # It may have ended by itself meanwhile (1094). A migration that started
       # since is killed on the next round.
       if holder, do: Conn.command(conn, "KILL CONNECTION #{holder}")
