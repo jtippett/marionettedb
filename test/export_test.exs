@@ -399,6 +399,44 @@ defmodule MarionetteDB.ExportTest do
       refute dump =~ "marionettedb_"
     end
 
+    # Found by a review: the counter was taken out of the whole definition, so a
+    # name or a comment holding the same text could change unseen.
+    test "only the table's own counter may move while it runs", c do
+      fresh = fn ->
+        for sql <- [
+              "DROP TABLE IF EXISTS t",
+              "CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, `n AUTO_INCREMENT=17` INT " <>
+                "COMMENT 'was AUTO_INCREMENT=17') COMMENT='next AUTO_INCREMENT=17'",
+              "INSERT INTO t (`n AUTO_INCREMENT=17`) VALUES (1)"
+            ],
+            do: {:ok, _} = MarionetteDB.query(c.db, c.ctx, sql)
+      end
+
+      fresh.()
+      export = paused_export(c.name)
+      assert_receive {:header, exporter}, 10_000
+      {:ok, _} = MarionetteDB.query(c.db, c.ctx, "INSERT INTO t (`n AUTO_INCREMENT=17`) VALUES (2), (3)")
+      send(exporter, :go)
+      {result, dump} = Task.await(export, 30_000)
+      assert {:ok, %{tables: 1, rows: 1}} = result
+      assert dump =~ "AUTO_INCREMENT=2 "
+      assert dump =~ "`n AUTO_INCREMENT=17`" and dump =~ "'was AUTO_INCREMENT=17'"
+
+      for change <- [
+            "ALTER TABLE t RENAME COLUMN `n AUTO_INCREMENT=17` TO `n AUTO_INCREMENT=18`",
+            "ALTER TABLE t MODIFY `n AUTO_INCREMENT=17` INT COMMENT 'was AUTO_INCREMENT=18'",
+            "ALTER TABLE t COMMENT = 'next AUTO_INCREMENT=18'"
+          ] do
+        fresh.()
+        export = paused_export(c.name)
+        assert_receive {:header, exporter}, 10_000
+        assert {:ok, _} = MarionetteDB.query(c.db, c.ctx, change)
+        send(exporter, :go)
+        {result, dump} = Task.await(export, 30_000)
+        assert conflict?(result), "#{change}: #{inspect(result)}\n#{dump}"
+      end
+    end
+
     test "a table created or renamed by the tenant while it runs fails it", c do
       for change <- ["CREATE TABLE later (id INT)", "RENAME TABLE b TO bb"] do
         {:ok, _} = MarionetteDB.query(c.db, c.ctx, "CREATE TABLE IF NOT EXISTS a (id INT)")

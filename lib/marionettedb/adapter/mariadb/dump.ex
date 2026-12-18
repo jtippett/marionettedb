@@ -185,8 +185,41 @@ defmodule MarionetteDB.Adapter.MariaDB.Dump do
     end
   end
 
+  # The counter is taken out of the table options only, after the column list
+  # closes and outside any parentheses. The same text in a name, a comment or a
+  # default is part of the definition, and a change to it fails the export.
   defp counterless(nil), do: nil
-  defp counterless(create), do: Regex.replace(~r/ AUTO_INCREMENT=\d+/, create, "")
+  defp counterless(create), do: counterless(create, 0, false, <<>>)
+
+  defp counterless(<<>>, _depth, _options?, out), do: out
+
+  defp counterless(<<q, rest::binary>>, depth, options?, out) when q in [?`, ?'] do
+    {out, rest} = quoted(rest, q, <<out::binary, q>>)
+    counterless(rest, depth, options?, out)
+  end
+
+  defp counterless(<<" AUTO_INCREMENT=", d, rest::binary>>, 0, true, out) when d in ?0..?9,
+    do: counterless(digitless(rest), 0, true, out)
+
+  defp counterless(<<?(, rest::binary>>, depth, options?, out),
+    do: counterless(rest, depth + 1, options?, <<out::binary, ?(>>)
+
+  defp counterless(<<?), rest::binary>>, depth, options?, out),
+    do: counterless(rest, depth - 1, options? or depth == 1, <<out::binary, ?)>>)
+
+  defp counterless(<<c, rest::binary>>, depth, options?, out),
+    do: counterless(rest, depth, options?, <<out::binary, c>>)
+
+  # A quoted name or string, copied whole: a doubled quote stays inside it, and
+  # so, in a string, does the character after a backslash.
+  defp quoted(<<q, q, rest::binary>>, q, out), do: quoted(rest, q, <<out::binary, q, q>>)
+  defp quoted(<<q, rest::binary>>, q, out), do: {<<out::binary, q>>, rest}
+  defp quoted(<<?\\, c, rest::binary>>, ?', out), do: quoted(rest, ?', <<out::binary, ?\\, c>>)
+  defp quoted(<<c, rest::binary>>, q, out), do: quoted(rest, q, <<out::binary, c>>)
+  defp quoted(<<>>, _q, out), do: {out, <<>>}
+
+  defp digitless(<<d, rest::binary>>) when d in ?0..?9, do: digitless(rest)
+  defp digitless(rest), do: rest
 
   defp columns(conn, name, table) do
     sql =
