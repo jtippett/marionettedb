@@ -143,7 +143,13 @@ defmodule MarionetteDB.MigrateFaultTest do
         result = MarionetteDB.migrate(c.db, c.ctx, files, opts)
         elapsed = System.monotonic_time(:millisecond) - started
         FaultProxy.disarm(c.proxy)
-        {check(c, files, "#{inspect(rules)} (#{elapsed} ms)", result), files}
+        label = "#{inspect(rules)} (#{elapsed} ms)"
+
+        # A migration that runs out of time before the record was never silenced.
+        for {{:blackhole, k}, _} <- rules,
+            do: assert_receive({:fault_proxy, :records, ^k}, 5_000, "#{label}: record #{k} was never sent")
+
+        {check(c, files, label, result), files}
       end)
 
     # If the very last clean-up was cut, the reconciler is what finishes it.
@@ -207,14 +213,18 @@ defmodule MarionetteDB.MigrateFaultTest do
     {total, files} = records(c, c.files, @holder)
     {runs, files} = records(c, files, @files)
 
+    # The swap is a few records before the end, and the writer can move it on by
+    # one. The last record is the goodbye, which nothing waits for.
     faults =
       for(
-        k <- [4, 8, 12, div(total, 2)] ++ Enum.to_list((total - 12)..total//3),
+        k <- [4, 8, 12, div(total, 2)] ++ Enum.to_list((total - 12)..(total - 1)//3),
         do: [{{:blackhole, k}, @holder}]
       ) ++
         for k <- 1..runs//4, do: [{{:blackhole, k}, @files}]
 
-    outcomes = with_writer(c, fn -> sweep(c, files, faults, timeout: 700) end)
+    # Every point must be reached within the time limit. A migration here takes
+    # under 0.1 s on a laptop and close to 1 s on a CI runner, under the writer.
+    outcomes = with_writer(c, fn -> sweep(c, files, faults, timeout: 3_000) end)
     assert Enum.any?(outcomes, &match?({_, false, {:error, %Error{category: :timeout}}}, &1))
     assert Enum.any?(outcomes, &match?({_, true, {:ok, _}}, &1))
   end
