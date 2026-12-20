@@ -23,7 +23,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- An export whose snapshot began after a migration had rebuilt its copy, but before the swap, could answer `:ok` with the old list of tables read from the new ones: without a table the migration added, and with rows or columns it changed. The export now notes the list of tables, their definitions and the record of applied migrations when it starts, checks them again after its last read, and fails with `:conflict` if any differ. It also fails if the tenant creates or renames a table while it runs.
+- An export whose snapshot began after a migration had rebuilt its copy, but before the swap, could answer `:ok` with the old list of tables read from the new ones: without a table the migration added, and with rows or columns it changed. The export now notes the list of tables, their definitions and the record of applied migrations when it starts, checks them again as it reads, and fails with `:conflict` if any differ. It also fails if the tenant creates or renames a table while it runs. A migration that reaches its swap after the export's first read waits for the export, which is not disturbed.
+- An export could answer `:ok` with a table's rows written as empty tuples, `() VALUES ()`, when another session's `RENAME TABLE` held that table while it waited for a third one. The export now waits for the table, and fails with `:conflict` if the server lists no columns for it.
 - A statement past its time limit returns even when the server does not answer the request to stop it. The request gets `cancel_grace_ms`, and then the statement's connection is closed, which ends its session.
 
 ### Upgrading from 0.2
