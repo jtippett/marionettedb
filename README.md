@@ -2,7 +2,7 @@
 
 Private, persistent SQL databases on a shared MariaDB server: one real database and two restricted accounts (read-write and read-only) per logical key, for example one per AI conversation thread. Agents write native MariaDB SQL; the application never handles credentials, physical names or connections.
 
-**Status:** 0.3.0, for trying out. Phases 2 and 3 of the [specification](https://github.com/jtippett/marionettedb/blob/main/marionettedb-v1-spec.md) are implemented: the safe execution core, and lifecycle and administration. Hardening is under way: fault injection, verified TLS, a capacity benchmark, credential rotation and independent review are done; runbooks and testing across several machines are not. Not ready for production.
+**Status:** 0.3.1, for trying out. Phases 2 and 3 of the [specification](https://github.com/jtippett/marionettedb/blob/main/marionettedb-v1-spec.md) are implemented: the safe execution core, and lifecycle and administration. Hardening is under way: fault injection, verified TLS, a capacity benchmark, credential rotation and independent review are done; runbooks and testing across several machines are not. Not ready for production.
 
 ## Try it
 
@@ -17,7 +17,7 @@ iex quickstart.exs       # the same, then a prompt with the instance still runni
 ## Installation
 
 ```elixir
-{:marionettedb, "~> 0.3.0"}
+{:marionettedb, "~> 0.3.1"}
 ```
 
 Requires Elixir 1.17 or later and MariaDB 12.3. `ecto_sql` is optional and only needed for the Ecto registry and audit sink.
