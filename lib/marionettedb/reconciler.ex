@@ -16,12 +16,16 @@ defmodule MarionetteDB.Reconciler do
   | `:undeleted` | Objects remain for a record already marked deleted | Dropped |
   | `:orphan_database`, `:orphan_account`, `:orphan_read_account` | An object named with this instance's prefix and no record at all | Reported only |
   | `:migration_leftover` | Copies left by a migration that was interrupted | Dropped |
+  | `:kept_copy_expired` | The tables a migration replaced, kept for longer than `migration_keep_ms` | Dropped |
   | `:prepared_xa` | A prepared XA transaction, which should never exist | Rolled back |
 
   `:account_*` findings are about a database's read-write account, and
   `:read_account_*` about its read-only one. Only names this instance's
   `:name_prefix` could have made are looked at, so instances with different
   prefixes can share a server without reporting each other's databases.
+
+  A kept copy inside its period is no finding. Each run looks at every database
+  that has one, which costs a connection and a few statements per database.
 
   Orphans are never adopted or dropped automatically. A finding's `:action` is
   `:repaired`, `:reported` or `:failed`.
@@ -100,6 +104,7 @@ defmodule MarionetteDB.Reconciler do
   end
 
   # A migration that is still running holds a lock, and its copies are left alone.
+  # So is a kept copy, until it is older than the policy keeps it.
   defp migration_copies(_instance, [], _records), do: []
 
   defp migration_copies(instance, ids, records) do
@@ -112,17 +117,19 @@ defmodule MarionetteDB.Reconciler do
           _ -> {nil, nil}
         end
 
-      action =
-        case instance.adapter.sweep_migration(instance.host, id) do
-          :in_use -> nil
-          {:ok, 0} -> nil
-          {:ok, _} -> :repaired
-          {:error, _} -> :failed
-        end
+      finding = &%{kind: &1, database_id: database_id, physical_name: name, action: &2}
 
-      if action,
-        do: [%{kind: :migration_leftover, database_id: database_id, physical_name: name, action: action}],
-        else: []
+      case instance.adapter.sweep_migration(instance.host, id, instance.policy.migration_keep_ms) do
+        :in_use ->
+          []
+
+        {:ok, %{leftover: leftover, expired: expired}} ->
+          if(leftover > 0, do: [finding.(:migration_leftover, :repaired)], else: []) ++
+            if expired > 0, do: [finding.(:kept_copy_expired, :repaired)], else: []
+
+        {:error, _} ->
+          [finding.(:migration_leftover, :failed)]
+      end
     end)
   end
 

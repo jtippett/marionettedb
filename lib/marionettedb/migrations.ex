@@ -18,8 +18,19 @@ defmodule MarionetteDB.Migrations do
   @doc "The reserved table, in every tenant database that has been migrated."
   def table, do: @table
 
-  @doc "Every table the library keeps inside tenant databases."
-  def reserved_tables, do: [MarionetteDB.RetryKey.table(), @table]
+  @doc "The table that marks a migration's old tables as a kept copy. Never in a tenant database."
+  def kept_table, do: "marionettedb_kept"
+
+  @doc "The marker's name until the swap that makes the copy a kept one."
+  def staged_kept_table, do: "marionettedb_kept_next"
+
+  @doc """
+  Every table name the library keeps for itself. Tenant SQL may name none of
+  them: the first two live inside tenant databases, and the others are moved
+  about beside a tenant's tables, so one of the tenant's own with that name
+  would be in the way.
+  """
+  def reserved_tables, do: [MarionetteDB.RetryKey.table(), @table, kept_table(), staged_kept_table()]
 
   @doc "The same, as a quoted SQL list."
   def reserved_sql, do: Enum.map_join(reserved_tables(), ", ", &"'#{&1}'")

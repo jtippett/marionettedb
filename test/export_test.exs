@@ -289,7 +289,15 @@ defmodule MarionetteDB.ExportTest do
       node = Instance.fetch!(VDB.Test)
       {:ok, files} = Migrations.parse(files, node.policy)
       limits = %{timeout_ms: 60_000, cancel_grace_ms: 300, max_rows: 100, max_result_bytes: 4096}
-      options = %{deadline: System.monotonic_time(:millisecond) + 60_000, max_tables: nil, limits: limits}
+
+      options = %{
+        deadline: System.monotonic_time(:millisecond) + 60_000,
+        max_tables: nil,
+        limits: limits,
+        keep_ms: 0,
+        lock: nil
+      }
+
       test = self()
 
       Task.async(fn ->
