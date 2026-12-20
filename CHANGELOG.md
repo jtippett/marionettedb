@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## 0.3.0 - 2026-12-20
+
 ### Added
 
 - `MarionetteDB.migrate/4` applies a list of SQL migration files in order of their names, all or nothing: the files run on a copy of the database, which one atomic `RENAME TABLE` puts in place. Applied files are recorded by name and SHA-256 inside the database, and a changed, missing or out-of-order file is refused. `MarionetteDB.migrations/2` lists them.
