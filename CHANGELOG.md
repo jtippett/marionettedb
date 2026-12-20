@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## 0.3.1 - 2026-12-20
+
 ### Added
 
 - `MarionetteDB.with_migration_lock/3` runs a function while its process holds the database's migration lock, a lock on the database server that at most one caller on any gateway node holds at a time. It is never waited for: a second caller gets `:conflict` at once. A `migrate/4` called inside the function, by the same process, runs under it. The lock ends with the function, the calling process or the node. If its session is lost, a migration under it does not swap.
