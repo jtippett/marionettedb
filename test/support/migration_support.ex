@@ -3,8 +3,27 @@ defmodule MarionetteDB.TestSupport.Migration do
   import MarionetteDB.TestSupport
   alias MarionetteDB.Adapter.MariaDB.Hold
 
-  @doc "Databases, accounts and sessions that a migration of `name` made and has not removed."
-  def leftovers(name) do
+  @doc "The database's kept copy on the server (the newest scratch database with a marker), or nil."
+  def kept(name) do
+    %{rows: rows} =
+      root!(
+        "SELECT table_schema FROM information_schema.tables " <>
+          "WHERE table_schema LIKE 'vdb--#{Hold.id(name)}%k' AND table_name = 'marionettedb_kept'"
+      )
+
+    rows
+    |> List.flatten()
+    |> Enum.max_by(&one!("SELECT made_at FROM `#{&1}`.marionettedb_kept"), NaiveDateTime, fn -> nil end)
+  end
+
+  @doc """
+  Databases, accounts and sessions that a migration of `name` made and has not
+  removed, apart from the kept copy.
+  """
+  def leftovers(name), do: scratch(name) -- List.wrap(kept(name))
+
+  @doc "Everything on the server that carries the database's scratch name."
+  def scratch(name) do
     like = "LIKE 'vdb--#{Hold.id(name)}%'"
 
     %{rows: rows} =

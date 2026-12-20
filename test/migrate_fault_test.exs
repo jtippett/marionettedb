@@ -18,11 +18,13 @@ defmodule MarionetteDB.MigrateFaultTest do
   @moduletag timeout: 900_000
 
   # The connections of one migration, in order: the read of what is applied, the
-  # holder, the two sessions of the temporary account, and the one that settles.
-  @holder 1
-  @define 2
-  @files 3
-  @settle 4
+  # session of the migration lock, the holder, the two sessions of the temporary
+  # account, and the one that settles.
+  @lock 1
+  @holder 2
+  @define 3
+  @files 4
+  @settle 5
 
   setup_all do
     {:ok, proxy} = FaultProxy.start_link(port())
@@ -119,9 +121,22 @@ defmodule MarionetteDB.MigrateFaultTest do
     end
 
     expected = if applied, do: [], else: [file]
-    assert {:ok, %{applied: ^expected}} = MarionetteDB.migrate(c.db, c.good, files), label
+    assert {:ok, %{applied: ^expected}} = repeat(c, c.good, files), label
     assert effects(c, file) == {1, 1}, "#{label}: applied twice, or not at all"
     {label, applied, result}
+  end
+
+  # The database's lock is refused, at once, until the interrupted call has
+  # answered and the server has ended the session of its migration.
+  defp repeat(c, ctx, files, attempts \\ 400) do
+    case MarionetteDB.migrate(c.db, ctx, files) do
+      {:error, %Error{category: :conflict, details: nil}} when attempts > 0 ->
+        Process.sleep(25)
+        repeat(c, ctx, files, attempts - 1)
+
+      answer ->
+        answer
+    end
   end
 
   # How many records the client sends on one of a migration's connections.
@@ -163,6 +178,17 @@ defmodule MarionetteDB.MigrateFaultTest do
   defp cuts(range) do
     hows = if System.get_env("MARIONETTEDB_TEST_ALL_CUTS"), do: [:forward, :drop], else: [:forward]
     for k <- range, how <- hows, do: {:cut, k, how}
+  end
+
+  test "the session of the migration lock is cut at every point", c do
+    {total, files} = records(c, c.files, @lock)
+    assert total >= 4
+    outcomes = sweep(c, files, for(cut <- cuts(1..total), do: [{cut, @lock}]))
+
+    # Without the lock nothing is tried; once the migration is done, losing it changes nothing.
+    assert Enum.any?(outcomes, &match?({_, false, {:error, %Error{category: :unavailable}}}, &1))
+    assert Enum.any?(outcomes, &match?({_, true, {:ok, _}}, &1))
+    refute Enum.any?(outcomes, &match?({_, _, {:error, %Error{category: :outcome_unknown}}}, &1))
   end
 
   test "the holding session is cut at every point", c do
@@ -243,8 +269,11 @@ defmodule MarionetteDB.MigrateFaultTest do
     defp alive?(session),
       do: one!("SELECT COUNT(*) FROM information_schema.processlist WHERE ID = #{session}") == 1
 
-    # Everything after the loss: the database is open, correct, and can be migrated
-    # again at once, also while stale work is still going on (`stale?`).
+    # Everything after the loss: the database is open and correct, also while stale
+    # work is still going on (`stale?`), and can be migrated again as soon as the
+    # interrupted call has given up the migration lock. A call whose holding
+    # session was killed under it finds that out when its file ends, which here
+    # is at the migration's time limit: until then it keeps the lock.
     defp recover(c, session, account, stale?) do
       wait_for(fn -> holder(c.name) == nil end)
       if stale?, do: assert(alive?(session), "the file's session should still have been busy")
@@ -254,7 +283,7 @@ defmodule MarionetteDB.MigrateFaultTest do
 
       # A clean retry, from another node, with files that can finish.
       files = next_file(c.files)
-      assert {:ok, %{applied: ["0001"]}} = MarionetteDB.migrate(c.db, other, files)
+      assert {:ok, %{applied: ["0001"]}} = repeat(c, other, files, 3_200)
       assert effects(c, "0001") == {1, 1}
       assert one!("SELECT COUNT(*) FROM `#{c.name}`.log") == 1
       # The stale session was ended and what it was working on is gone.
@@ -280,9 +309,10 @@ defmodule MarionetteDB.MigrateFaultTest do
 
       root!("KILL CONNECTION #{holder(c.name)}")
       {other, files} = recover(c, session, account, true)
-      # The interrupted call held a different file of that name, and says so rather than claim it.
+      # The interrupted call held a different file of that name, and says so rather
+      # than claim it. It answered before the retry could run: at its time limit.
       assert_receive {:answer, {:error, %Error{category: category}}}, 20_000
-      assert category in [:unavailable, :outcome_unknown]
+      assert category in [:unavailable, :outcome_unknown, :timeout]
       steady(c, other, files)
     end
 

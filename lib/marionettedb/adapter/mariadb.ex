@@ -238,14 +238,14 @@ defmodule MarionetteDB.Adapter.MariaDB do
 
   @doc """
   Refuses new logins to both accounts and ends every open session, and any
-  migration under way. Takes effect for all gateway nodes.
+  migration under way. Takes effect for all gateway nodes. A kept copy stays.
   """
   @spec lock(Host.t(), String.t()) :: :ok | {:error, :held | Conn.error()}
   def lock(%Host{} = host, name) do
     check_name!(host, name)
 
     with_service(host, :provisioner, fn conn ->
-      with {:ok, _} <- CopySwap.stop(host, conn, name),
+      with {:ok, _} <- CopySwap.stop(host, conn, name, :all),
            do:
              run_all(conn, [
                "ALTER USER #{account(host, name, :write)} ACCOUNT LOCK",
@@ -275,8 +275,9 @@ defmodule MarionetteDB.Adapter.MariaDB do
     check_name!(host, name)
 
     with_service(host, :provisioner, fn conn ->
-      # A copy left by an interrupted migration holds the same data; stopping clears it too.
-      with {:ok, _} <- CopySwap.stop(host, conn, name) do
+      # A copy left by an interrupted migration holds the same data, and the kept
+      # copy older data; stopping clears both.
+      with {:ok, _} <- CopySwap.stop(host, conn, name, 0) do
         # A locked account's sessions are already gone; kill again in case of a retry after unlock.
         kill(conn, name)
 
@@ -326,8 +327,8 @@ defmodule MarionetteDB.Adapter.MariaDB do
       `%{name => %{locked: boolean, conforming: boolean, connections: integer}}`. `conforming`
       covers grants, TLS and global privileges; `connections` is the account's connection
       limit, which the reconciler compares with the record.
-    * `:migration_copies` - ids of databases with a copy made by a migration, running or
-      interrupted, to pass to `sweep_migration/2`
+    * `:migration_copies` - ids of databases with a copy made by a migration, running,
+      interrupted or kept, to pass to `sweep_migration/3`
     * `:prepared_xa` - identifiers of prepared XA transactions, ready to pass to `rollback_xa/2`
   """
   @spec inventory(Host.t()) :: {:ok, map()} | {:error, Conn.error()}
@@ -829,8 +830,62 @@ defmodule MarionetteDB.Adapter.MariaDB do
     CopySwap.settle(host, name, wait_ms, on_connected)
   end
 
-  @doc "Removes what an interrupted migration left, by an id from `inventory/1`."
-  def sweep_migration(%Host{} = host, id), do: CopySwap.sweep(host, id)
+  @doc """
+  Removes what an interrupted migration left, by an id from `inventory/1`, and
+  the kept copy once it is older than `keep_ms`.
+  """
+  def sweep_migration(%Host{} = host, id, keep_ms), do: CopySwap.sweep(host, id, keep_ms)
+
+  @doc "The database's kept copy, or nil. See `MarionetteDB.Admin.kept_copy/2`."
+  def kept_copy(%Host{} = host, name) do
+    check_name!(host, name)
+    CopySwap.kept(host, name)
+  end
+
+  @doc "Puts the kept copy back in place. `MarionetteDB.Admin.undo_migration/2` describes it."
+  def undo_migration(%Host{} = host, name, ready, options, on_connected) do
+    check_name!(host, name)
+    CopySwap.restore(host, name, ready, options, on_connected)
+  end
+
+  # ---- the migration lock ------------------------------------------------
+
+  @doc """
+  Opens a session that holds the database's migration lock, without waiting for
+  it: `{:error, :held}` if another session has it or a migration is running.
+  The lock lasts as long as the session, which the server ends after `idle_s`
+  seconds without a `keep_lock/1`.
+  """
+  @spec take_lock(Host.t(), String.t(), pos_integer()) ::
+          {:ok, Conn.t(), non_neg_integer()} | {:error, :held | Conn.error()}
+  def take_lock(%Host{} = host, name, idle_s) when is_integer(idle_s) and idle_s > 0 do
+    check_name!(host, name)
+    creds = host.provisioner
+
+    with {:ok, conn} <-
+           Conn.connect(host, Keyword.fetch!(creds, :username), Keyword.fetch!(creds, :password), nil) do
+      with :ok <- run_all(conn, ["SET SESSION wait_timeout = #{idle_s}"]),
+           :ok <- Hold.lock(conn, Hold.id(name)) do
+        {:ok, conn, Conn.connection_id(conn)}
+      else
+        error ->
+          Conn.close(conn)
+          error
+      end
+    end
+  end
+
+  @doc "Tells the server the lock's session is still in use."
+  @spec keep_lock(Conn.t()) :: :ok | {:error, Conn.error()}
+  def keep_lock(conn), do: run_all(conn, ["DO 1"])
+
+  @doc "Gives the lock up and ends its session."
+  @spec release_lock(Conn.t(), String.t()) :: :ok
+  def release_lock(conn, name) do
+    # Closing alone would do, but the server would release the lock a moment later.
+    _ = Hold.unlock(conn, Hold.id(name))
+    Conn.close(conn)
+  end
 
   # ---- helpers -----------------------------------------------------------
 

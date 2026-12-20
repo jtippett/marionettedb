@@ -717,7 +717,7 @@ defmodule MarionetteDB.MigrateTest do
       assert {:ok, _} = Task.await(writer, 60_000)
     end
 
-    test "two migrations at once: one waits, and then meets the other's record", c do
+    test "two migrations at once: one runs, and the others are refused or find nothing to do", c do
       files = [@init, {"2", "CREATE TABLE two (id INT); INSERT INTO two VALUES (1)"}]
 
       answers =
@@ -730,26 +730,25 @@ defmodule MarionetteDB.MigrateTest do
         )
         |> Task.await_many(60_000)
 
-      assert Enum.sort_by(for({:ok, %{applied: a}} <- answers, do: length(a)), & &1) == [
-               0,
-               0,
-               0,
-               0,
-               0,
-               0,
-               0,
-               2
-             ]
+      # One applies both files. Another is refused if it came while that one ran,
+      # and has nothing to do if it came after.
+      assert [2] = for({:ok, %{applied: [_ | _] = a}} <- answers, do: length(a))
+
+      assert Enum.all?(answers, fn
+               {:ok, %{applied: applied}} -> length(applied) in [0, 2]
+               {:error, %Error{category: :conflict, details: nil}} -> true
+               _ -> false
+             end)
 
       assert rows(c, "SELECT * FROM two") == [[1]]
+      assert {:ok, %{applied: []}} = migrate(c, files)
 
       # Two that disagree: exactly one takes effect.
       a = files ++ [{"z", "CREATE TABLE a (id INT)"}]
       b = files ++ [{"z", "CREATE TABLE b (id INT)"}]
       [x, y] = [a, b] |> Enum.map(&Task.async(fn -> migrate(c, &1) end)) |> Task.await_many(60_000)
 
-      assert [{:error, %Error{category: :conflict, details: %{reason: :changed}}}, {:ok, _}] =
-               Enum.sort([x, y])
+      assert [{:error, %Error{category: :conflict}}, {:ok, _}] = Enum.sort([x, y])
     end
 
     test "readers never see a half-way state, and a long one delays the swap", c do

@@ -23,6 +23,11 @@ defmodule MarionetteDB.Adapter.MariaDB.Hold do
   # one, clearing up after one, or suspending or deleting the database. Only the
   # migration's own session can make a swap, so only it may be ended by another;
   # it alone also holds the runner lock, which says so.
+  #
+  # The caller's lock is a third name, held by a session of its own for as long
+  # as a caller wants no one else to migrate the database (see MarionetteDB.Lock).
+  # It cannot be the migration lock: that one belongs to the session that makes
+  # the swap, which is opened anew for each migration and waited for by others.
 
   alias MarionetteDB.Adapter.MariaDB.Conn
 
@@ -34,6 +39,38 @@ defmodule MarionetteDB.Adapter.MariaDB.Hold do
   defp slot(id, n), do: "marionettedb:#{id}:#{n}"
   defp migration(id), do: "marionettedb:#{id}:migration"
   defp runner(id), do: "marionettedb:#{id}:runner"
+  defp caller(id), do: "marionettedb:#{id}:lock"
+
+  @doc """
+  Takes the caller's lock for this session, without waiting. It is refused
+  (`:held`) while another session holds it, and also while a migration is
+  running: one whose caller lost this lock may still be about to swap, and
+  nobody may take the lock before it has ended.
+  """
+  @spec lock(Conn.t(), String.t()) :: :ok | {:error, :held | Conn.error()}
+  def lock(conn, id) do
+    with :ok <- get(conn, caller(id), 0),
+         {:ok, %{rows: [[nil]]}} <- Conn.command(conn, "SELECT IS_USED_LOCK('#{runner(id)}')") do
+      :ok
+    else
+      {:ok, _} ->
+        _ = unlock(conn, id)
+        {:error, :held}
+
+      error ->
+        error
+    end
+  end
+
+  @doc "Gives the caller's lock up."
+  def unlock(conn, id), do: Conn.command(conn, "SELECT RELEASE_LOCK('#{caller(id)}')")
+
+  @doc "Whether the session with this connection id holds the caller's lock now."
+  @spec locked_by?(Conn.t(), String.t(), non_neg_integer()) :: {:ok, boolean()} | {:error, Conn.error()}
+  def locked_by?(conn, id, connection_id) do
+    with {:ok, %{rows: [[holder]]}} <- Conn.command(conn, "SELECT IS_USED_LOCK('#{caller(id)}')"),
+         do: {:ok, holder == connection_id}
+  end
 
   @doc "Takes one slot for a session of the read-write account, without waiting."
   @spec enter(Conn.t(), String.t()) :: :ok | {:error, :held | Conn.error()}

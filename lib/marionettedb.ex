@@ -33,6 +33,7 @@ defmodule MarionetteDB do
     Filter,
     Handle,
     Instance,
+    Lock,
     Migrations,
     Migrator,
     Policy,
@@ -317,8 +318,10 @@ defmodule MarionetteDB do
   Calls on the read-write account, which is the default for reads too, wait up to
   `busy_wait_ms` and then return `:busy`. Calls with `access: :read` see the old
   tables until the swap and the new ones after it; a read transaction that spans
-  the swap may get `:conflict`. A second `migrate/4` waits for the first and then
-  applies only what is still missing. A read or export that runs for long delays
+  the swap may get `:conflict`. A second `migrate/4` with something to apply is
+  refused with `:conflict` at once, as is one made while another caller holds the
+  database's lock (see `with_migration_lock/3`); one with nothing left to apply
+  answers as usual. A read or export that runs for long delays
   the swap, and past the time limit makes the call return `:busy`. Suspending,
   deleting or purging the database ends the migration, which then returns
   `:conflict`; once that call has returned, the swap can no longer happen.
@@ -355,6 +358,13 @@ defmodule MarionetteDB do
       generated columns. With a trigger the swap fails and nothing changes.
     * Exports hold the tables and rows but not the record of applied files.
 
+  ## Undoing one
+
+  The tables a migration replaced are not dropped. They are kept for
+  `migration_keep_ms` (7 days), out of the tenant's reach, and
+  `MarionetteDB.Admin.undo_migration/2` puts them back. Only the last migration's
+  are kept: the next one replaces them. See `MarionetteDB.Admin.kept_copy/2`.
+
   ## Options
 
     * `:timeout` (milliseconds), which may only tighten `migration_timeout_ms`.
@@ -374,12 +384,77 @@ defmodule MarionetteDB do
          statements = for(file <- pending, sql <- file.statements, do: {sql, []}),
          {:ok, record} <- quota(instance, record, statements, true),
          limits = limits(policy, opts, policy.migration_timeout_ms, :write),
-         {:ok, names} <- Migrator.run(instance, record, files, Enum.map(pending, & &1.name), limits) do
+         expected = Enum.map(pending, & &1.name),
+         # Every migration runs under the database's lock, its caller's or one of its own.
+         {:ok, result} <-
+           Lock.run(instance, record, fn -> Migrator.run(instance, record, files, expected, limits) end),
+         {:ok, names} <- result do
       {:ok, %{applied: names}}
     else
       {:ok, []} -> {:ok, %{applied: []}}
       {:error, _} = error -> error
     end
+  end
+
+  @doc """
+  Runs `fun` while this process holds the database's migration lock, and
+  returns `{:ok, value}` with what it returned. At most one caller holds the
+  lock at a time, on any gateway node. It is never waited for: if another
+  caller holds it, or a migration of the database is running, the answer is
+  `:conflict` at once and `fun` is not run.
+
+  `migrate/4` always runs under this lock. Called alone it takes the lock for
+  itself, so a migration is refused with `:conflict` while another caller holds
+  the lock. Called inside `fun`, by the same process, it runs under the lock
+  already held. That is what this function is for: an application that records
+  the schema's version somewhere else can check it, migrate, and record the new
+  one, with no other caller migrating in between.
+
+      MarionetteDB.with_migration_lock(db, context, fn ->
+        with :ok <- MyApp.check_version(site),
+             {:ok, _} <- MarionetteDB.migrate(db, context, files),
+             do: MyApp.commit_version(site)
+      end)
+
+  ## What it is
+
+  A lock on the database server, held by a session of its own (a different lock
+  from the write hold, which belongs to the session that makes the swap). It
+  ends when `fun` returns or raises, when the calling process dies, and when
+  this node or its connection to the server is lost; the server then frees it
+  within about 30 seconds at most. The same process may nest calls. Another
+  process, such as a task started inside `fun`, does not hold the lock, and a
+  `migrate/4` it calls is refused.
+
+  If the lock's session is lost while `fun` runs, `fun` runs on, but a
+  migration under it does not swap: the session that would swap looks, as the
+  last thing before it does, whether the lock is still held by the session
+  that took it, and gives up with `:conflict` otherwise. Should the lock be
+  lost in the moment after that look, the swap is made, and nobody else can
+  take the lock until that migration's session has ended.
+
+  The lock belongs to a database that exists: it is taken on a handle, and
+  there is no lock for a key whose database has not been created. Create the
+  database first (`open/3` with `create: true`, which is safe to race) and take
+  the lock then. The database must be ready; a suspended one gives `:forbidden`.
+
+  The lock binds callers of this release or later. A node still running 0.3.0
+  migrates without it.
+  """
+  @spec with_migration_lock(db(), Context.t(), (-> value)) :: {:ok, value} | {:error, Error.t()}
+        when value: var
+  def with_migration_lock(%Handle{} = db, %Context{} = context, fun) when is_function(fun, 0) do
+    instance = Instance.fetch!(context.instance)
+
+    # Only reading the record is guarded: what `fun` raises is the caller's.
+    found =
+      try do
+        record(instance, db, context, true)
+      rescue
+        MarionetteDB.RegistryError -> MarionetteDB.RegistryError.unavailable()
+      end
+
+    with {:ok, record} <- found, do: Lock.run(instance, record, fun)
   end
 
   @doc """

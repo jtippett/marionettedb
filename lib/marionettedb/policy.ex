@@ -20,6 +20,8 @@ defmodule MarionetteDB.Policy do
     * `migration_timeout_ms` - the migration's work budget (60 seconds). Server rollback
       can hold writers longer. Checking the outcome can also delay the response.
     * `max_migration_bytes` - the size of all migration files together (1 MiB).
+    * `migration_keep_ms` - how long the tables a migration replaced are kept, so that
+      `MarionetteDB.Admin.undo_migration/2` can put them back (7 days). Zero keeps none.
 
   At most 64 requests can use a database's read-write account at once, whatever
   `max_write_connections` says.
@@ -58,7 +60,8 @@ defmodule MarionetteDB.Policy do
             retry_key_retention_ms: 24 * 3_600_000,
             max_retry_result_bytes: 65_536,
             migration_timeout_ms: 60_000,
-            max_migration_bytes: 1_048_576
+            max_migration_bytes: 1_048_576,
+            migration_keep_ms: 7 * 24 * 3_600_000
 
   @type t :: %__MODULE__{}
 
@@ -69,6 +72,9 @@ defmodule MarionetteDB.Policy do
     for key <- [:max_write_connections, :max_read_connections],
         not (is_integer(Map.fetch!(policy, key)) and Map.fetch!(policy, key) > 0),
         do: raise(ArgumentError, "#{inspect(key)} must be a positive integer")
+
+    (is_integer(policy.migration_keep_ms) and policy.migration_keep_ms >= 0) or
+      raise ArgumentError, ":migration_keep_ms must be a non-negative integer"
 
     policy
   end

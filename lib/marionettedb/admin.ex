@@ -25,6 +25,8 @@ defmodule MarionetteDB.Admin do
     Filter,
     Instance,
     Lifecycle,
+    Lock,
+    Migrator,
     Policy,
     Reconciler,
     Rotation,
@@ -246,6 +248,101 @@ defmodule MarionetteDB.Admin do
     end
   end
 
+  @doc """
+  Describes the database's kept copy: the tables its last migration replaced,
+  which stay on the storage host for `migration_keep_ms` (7 days) so that
+  `undo_migration/2` can put them back. Returns `nil` when there is none.
+
+    * `:made_at` - when the copy was made (UTC), which is when the migration's swap happened.
+    * `:migrations` - the names of the migration files applied in the copy.
+    * `:precedes` - the first file applied to the database since, which is the first one
+      `undo_migration/2` would take back. `nil` when the copy is not an earlier state of
+      the database: after an undo it holds the later one.
+    * `:size_bytes` - its approximate size.
+    * `:physical_name` - the copy's database on the server, for a caller with `:read_content`.
+
+  There is at most one kept copy per database: a later migration replaces it,
+  and so does an undo. It is a database of its own on the server, named the
+  host's `:name_prefix`, `--`, 16 hex digits that identify the database, 8 random
+  hex digits and `k` (for example `vdb--5f0c2a9e41d87b3600c1e2f3k`, as the regular
+  expression `^<prefix>--[0-9a-f]{24}k$`). The tenant's accounts hold no grant on
+  it and tenant SQL cannot name it; it counts towards no limit of the tenant's,
+  and is left out of exports. It does take space on the host. Purging the
+  database removes it; suspending or deleting it does not.
+  """
+  @spec kept_copy(Context.t(), String.t()) :: result(map() | nil)
+  def kept_copy(%Context{} = context, id) do
+    with {:ok, instance} <- authorize(context, :inventory),
+         {:ok, record} <- live(instance, id) do
+      case instance.adapter.kept_copy(instance.host, record.physical_name) do
+        {:ok, nil} ->
+          {:ok, nil}
+
+        {:ok, kept} ->
+          base = Map.take(kept, [:made_at, :migrations, :precedes, :size_bytes])
+
+          {:ok,
+           if(Context.can?(context, :read_content),
+             do: Map.put(base, :physical_name, kept.database),
+             else: base
+           )}
+
+        {:error, _} ->
+          {:error, Error.new(:unavailable, "the storage host could not be reached")}
+      end
+    end
+  end
+
+  @doc """
+  Discards every write made since the database's last migration, by putting the
+  kept copy's tables back in place of the current ones. The record of applied
+  migrations goes back with them, so `MarionetteDB.migrations/2` matches the
+  tables again, and a later `migrate/4` applies the files that were taken back.
+  Returns `%{migrations: names}`, the files applied in the tables now in place.
+
+  The exchange is one `RENAME TABLE`, made under the write hold and the
+  migration lock, as a migration's swap is: every write is either in the tables
+  that leave or refused. The tables that leave are not dropped. They become the
+  new kept copy, so a second `undo_migration/2` undoes the first, once: the two
+  states change places each time.
+
+  `:not_found` means there is no kept copy: the database was never migrated, or
+  the copy is older than `migration_keep_ms` and was removed. `:conflict` means
+  another caller holds the migration lock, or the database is being deleted. A
+  suspended database can be put back. If the answer is lost the result is
+  looked up, as for a migration; `:outcome_unknown` means even that failed, and
+  `kept_copy/2` then shows which state is in place.
+
+  The work is limited by `migration_timeout_ms`, and takes time in proportion to
+  the kept copy's size: its tables are rebuilt first, so that a read transaction
+  that began before the exchange fails with `:conflict` instead of reading both
+  states.
+  """
+  @spec undo_migration(Context.t(), String.t()) :: result(%{migrations: [String.t()]})
+  def undo_migration(%Context{} = context, id) do
+    with {:ok, instance} <- authorize(context, :operate) do
+      Audit.run(instance, context.principal, :undo_migration, [id], nil, fn ->
+        policy = instance.policy
+
+        limits = %{
+          timeout_ms: policy.migration_timeout_ms,
+          max_rows: policy.max_rows,
+          max_result_bytes: policy.max_result_bytes,
+          cancel_grace_ms: policy.cancel_grace_ms
+        }
+
+        with {:ok, %Record{state: state} = record} when state in [:ready, :suspended] <- live(instance, id),
+             {:ok, result} <- Lock.run(instance, record, fn -> Migrator.undo(instance, record, limits) end),
+             {:ok, names} <- result do
+          {:ok, %{migrations: names}}
+        else
+          {:ok, %Record{}} -> {:error, Error.new(:conflict, "the database is being deleted")}
+          {:error, _} = error -> error
+        end
+      end)
+    end
+  end
+
   @doc "Runs the reconciler now and returns its findings. See `MarionetteDB.Reconciler`."
   @spec reconcile(Context.t()) :: result([map()])
   def reconcile(%Context{} = context) do
@@ -270,6 +367,8 @@ defmodule MarionetteDB.Admin do
                  restore: 2,
                  export: 3,
                  reconcile: 1,
+                 kept_copy: 2,
+                 undo_migration: 2,
                  rotate_credentials: 2,
                  rotate_outdated: 2
 
@@ -359,6 +458,18 @@ defmodule MarionetteDB.Admin do
 
   def reconcile(a0) do
     super(a0)
+  rescue
+    MarionetteDB.RegistryError -> MarionetteDB.RegistryError.unavailable()
+  end
+
+  def kept_copy(a0, a1) do
+    super(a0, a1)
+  rescue
+    MarionetteDB.RegistryError -> MarionetteDB.RegistryError.unavailable()
+  end
+
+  def undo_migration(a0, a1) do
+    super(a0, a1)
   rescue
     MarionetteDB.RegistryError -> MarionetteDB.RegistryError.unavailable()
   end

@@ -6,6 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `MarionetteDB.with_migration_lock/3` runs a function while its process holds the database's migration lock, a lock on the database server that at most one caller on any gateway node holds at a time. It is never waited for: a second caller gets `:conflict` at once. A `migrate/4` called inside the function, by the same process, runs under it. The lock ends with the function, the calling process or the node. If its session is lost, a migration under it does not swap.
+- A migration keeps the tables it replaced, for the new policy option `migration_keep_ms` (7 days; zero keeps none). `MarionetteDB.Admin.kept_copy/2` describes the kept copy and `MarionetteDB.Admin.undo_migration/2` puts it back in place, discarding the writes made since, with the record of applied migrations to match. The tables that leave become the new kept copy, so an undo can itself be undone once. A database has at most one kept copy: the next migration replaces it.
+- The kept copy is a database named `<name_prefix>--<16 hex><8 hex>k`. The tenant's accounts cannot reach it, it counts towards none of the tenant's limits, exports leave it out, and a purge removes it.
+- Reconciler finding `:kept_copy_expired`, for a kept copy removed at the end of its period.
+
+### Changed
+
+- **`migrate/4` takes the database's migration lock**, so a second `migrate/4` with something to apply no longer waits for the first: it returns `:conflict` at once, as does one made while another caller holds the lock. A call with nothing to apply is answered as before. A caller that used to rely on the wait should try again on `:conflict`.
+- A migration needs room for the kept copy until it expires, and the reconciler opens one connection per database that has one.
+- The scratch database that receives the old tables ends in `k`, where 0.3.0 used `o` and dropped it. Leftovers named with `o` are still cleared away.
+- Tenant SQL may not name the tables `marionettedb_kept` and `marionettedb_kept_next`.
+- `MarionetteDB.Adapter.MariaDB.sweep_migration/3` takes the period to keep and returns `%{leftover:, expired:}`.
+
+### Upgrading from 0.3.0
+
+No registry migration and no new grants. Deploy to every node before relying on either addition: a node still running 0.3.0 migrates without the lock, and neither keeps a copy nor removes one, so after its migration an older kept copy would be the one put back. A tenant that already has its own table named `marionettedb_kept` or `marionettedb_kept_next` must rename it first.
+
 ## 0.3.0 - 2026-12-20
 
 ### Added

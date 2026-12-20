@@ -11,7 +11,7 @@ defmodule MarionetteDB.Migrator do
   # A suspension or deletion ends a migration under way by ending its session,
   # which reaches here as a lost connection and is settled the same way.
 
-  alias MarionetteDB.{Admission, Error, Executor, Instance, Migrations, Policy}
+  alias MarionetteDB.{Admission, Error, Executor, Instance, Lock, Migrations, Policy}
   alias MarionetteDB.Registry.Record
 
   # On top of the migration's own limit, so that it normally stops by itself.
@@ -29,7 +29,10 @@ defmodule MarionetteDB.Migrator do
     options = %{
       deadline: System.monotonic_time(:millisecond) + limits.timeout_ms,
       max_tables: if(policy.quota_action == :restrict, do: policy.max_tables),
-      limits: limits
+      limits: limits,
+      keep_ms: policy.migration_keep_ms,
+      # The caller's lock, when this process holds it: checked again just before the swap.
+      lock: Lock.held(record.id)
     }
 
     outcome =
@@ -41,7 +44,7 @@ defmodule MarionetteDB.Migrator do
                 instance.host,
                 name,
                 &Migrations.pending(&1, files),
-                fn -> ready(instance, record.id) end,
+                fn -> ready(instance, record.id, [:ready]) end,
                 options,
                 on_connected
               )
@@ -78,12 +81,81 @@ defmodule MarionetteDB.Migrator do
     result
   end
 
-  # Asked just before the swap: a database suspended, deleted or purged meanwhile is left alone.
-  defp ready(instance, id) do
-    case Instance.registry(instance, :fetch_by_id, [id]) do
-      {:ok, %Record{state: :ready}} ->
-        :ok
+  @doc """
+  Puts the database's kept copy back in place of its tables, and keeps those as
+  the new kept copy. Returns the names of the migration files applied in the
+  tables now live. The caller holds the database's lock.
+  """
+  @spec undo(Instance.t(), Record.t(), map()) :: {:ok, [String.t()]} | {:error, Error.t()}
+  def undo(%Instance{} = instance, record, limits) do
+    name = record.physical_name
+    # Chosen here, so that a lost answer can be settled by looking for it.
+    suffix = Base.encode16(:crypto.strong_rand_bytes(4), case: :lower)
 
+    options = %{
+      deadline: System.monotonic_time(:millisecond) + limits.timeout_ms,
+      keep_ms: instance.policy.migration_keep_ms,
+      lock: Lock.held(record.id),
+      suffix: suffix
+    }
+
+    outcome =
+      Executor.run_change(instance, %{limits | timeout_ms: limits.timeout_ms + @margin_ms}, fn on_connected ->
+        instance.adapter.undo_migration(
+          instance.host,
+          name,
+          # A suspended database may be put back too; one being deleted may not.
+          fn -> ready(instance, record.id, [:ready, :suspended]) end,
+          options,
+          on_connected
+        )
+      end)
+
+    case outcome do
+      {:ok, applied} ->
+        {:ok, applied}
+
+      {:error, %{phase: phase, error: error} = failure} ->
+        if phase == :swap or lost?(error),
+          do: settle_undo(instance, record, suffix, limits, describe(failure, instance, record)),
+          else: {:error, describe(failure, instance, record)}
+
+      {:deadline, _} ->
+        settle_undo(instance, record, suffix, limits, timeout())
+
+      :crashed ->
+        settle_undo(instance, record, suffix, limits, crashed())
+    end
+  end
+
+  # The exchange was made if and only if the kept copy is now the one this call
+  # named. Should it be neither that one nor absent in a way that says so, the
+  # outcome is not known.
+  defp settle_undo(instance, record, suffix, limits, not_applied) do
+    limits = %{limits | timeout_ms: @settle_ms + @margin_ms}
+    name = record.physical_name
+
+    with {:ok, applied} <-
+           Executor.run_change(
+             instance,
+             limits,
+             &instance.adapter.settle_migration(instance.host, name, @settle_ms, &1)
+           ),
+         {:ok, kept} <- instance.adapter.kept_copy(instance.host, name) do
+      if kept != nil and String.ends_with?(kept.database, suffix <> "k"),
+        do: {:ok, Enum.map(applied, &elem(&1, 0))},
+        else: {:error, stopped(instance, record, [:ready, :suspended], not_applied)}
+    else
+      _ -> {:error, unknown()}
+    end
+  end
+
+  # Asked just before the swap: a database suspended, deleted or purged meanwhile is left alone.
+  defp ready(instance, id, states) do
+    with {:ok, %Record{state: state}} <- Instance.registry(instance, :fetch_by_id, [id]),
+         true <- state in states do
+      :ok
+    else
       _ ->
         {:error,
          Error.new(
@@ -133,7 +205,7 @@ defmodule MarionetteDB.Migrator do
 
         if Enum.all?(files, fn file -> hashes[file.name] == file.hash end),
           do: {:ok, expected},
-          else: {:error, stopped(instance, record, not_applied)}
+          else: {:error, stopped(instance, record, [:ready], not_applied)}
 
       _ ->
         {:error, unsettled}
@@ -141,8 +213,8 @@ defmodule MarionetteDB.Migrator do
   end
 
   # Not applied. If the database was suspended or deleted meanwhile, that is what ended it.
-  defp stopped(instance, record, error) do
-    case ready(instance, record.id) do
+  defp stopped(instance, record, states, error) do
+    case ready(instance, record.id, states) do
       {:error, %Error{category: :conflict} = conflict} -> conflict
       _ -> error
     end
@@ -151,8 +223,8 @@ defmodule MarionetteDB.Migrator do
   defp unknown do
     Error.new(
       :outcome_unknown,
-      "the connection to the storage host was lost, so the migration may or may not have been applied; " <>
-        "run it again with the same files, nothing is applied twice"
+      "the connection to the storage host was lost, so the change may or may not have been made; " <>
+        "a migration can be run again with the same files, nothing is applied twice"
     )
   end
 
@@ -179,6 +251,17 @@ defmodule MarionetteDB.Migrator do
   end
 
   defp describe(%{error: :out_of_time}, _instance, _record), do: timeout()
+
+  defp describe(%{error: :lock_lost}, _instance, _record) do
+    Error.new(
+      :conflict,
+      "the migration lock this call ran under was lost, so another caller may have the database; " <>
+        "nothing was changed"
+    )
+  end
+
+  defp describe(%{error: :nothing_kept}, _instance, _record),
+    do: Error.new(:not_found, "the database has no kept copy to put back; nothing was changed")
 
   defp describe(%{error: {:disturbed, table}}, _instance, _record) do
     Error.new(
@@ -238,7 +321,7 @@ defmodule MarionetteDB.Migrator do
 
   # Messages may name the copy as well as the database itself.
   defp clean(message, instance, record) do
-    ~r/#{instance.host.name_prefix}--[0-9a-f]{24}[co]/
+    ~r/#{instance.host.name_prefix}--[0-9a-f]{24}[cok]/
     |> Regex.scan(message)
     |> List.flatten()
     |> Enum.uniq()

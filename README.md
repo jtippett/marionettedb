@@ -86,7 +86,7 @@ Every call returns `{:ok, value}` or `{:error, %MarionetteDB.Error{category: ...
 - **Bounded execution.** One short-lived connection per request, prepared statements only, a deadline with server-side cancellation, and results read through a cursor up to a row and byte limit.
 - **Honest outcomes.** A write whose response is lost returns `:outcome_unknown` and is never replayed.
 - **Retry keys.** With `retry_key:` a write or transaction stores its key and result in the tenant's database in the same transaction, so repeating the call with the same key answers the first result instead of running again. This settles `:outcome_unknown`. A recorded key is answered even if the database has gone over its quota since; only a new key is refused for size. See `MarionetteDB.transaction/4`.
-- **Migrations.** `migrate/4` applies a set of SQL files to a copy of the database and swaps it in with one atomic statement, so a failure or crash leaves the database as it was. See [Migrations](#migrations), and read its upgrade steps before the first one.
+- **Migrations.** `migrate/4` applies a set of SQL files to a copy of the database and swaps it in with one atomic statement, so a failure or crash leaves the database as it was. See [Migrations](#migrations), and read its upgrade steps before the first one. The tables a migration replaced are kept for seven days and can be put back; a lock lets a caller keep every other migration out while it checks, migrates and records the result.
 - **Derived credentials.** Tenant passwords are computed from a master key and never stored, a different one for each account. One database's passwords, or the master key itself, can be rotated while everything stays in use.
 - **Self-repair.** A tenant that drops its own database or changes its own password is restored on the next request.
 - **Registry.** A behaviour with an Ecto implementation and an in-memory one for tests.
@@ -95,13 +95,53 @@ Every call returns `{:ok, value}` or `{:error, %MarionetteDB.Error{category: ...
 - **Administration.** An inventory of every database, schema inspection, read-only SQL that can join across tenant databases, and size measurement in bounded background batches.
 - **Audit.** Every privileged read and lifecycle operation is recorded before and after it happens; if the record cannot be written, the action is refused.
 - **Export.** A streaming logical dump of one database to a configured destination, read from one consistent snapshot while the database stays in use.
-- **Reconciler.** Finishes interrupted creations and purges, resets drifted grants, lock state and character sets, drops the copies of interrupted migrations, reports orphans, and rolls back stray XA transactions.
+- **Reconciler.** Finishes interrupted creations and purges, resets drifted grants, lock state and character sets, drops the copies of interrupted migrations and kept copies past their period, reports orphans, and rolls back stray XA transactions.
 
 ## Migrations
 
 `MarionetteDB.migrate/4` takes the complete list of migration files as `{name, sql}` pairs and applies those the database does not have yet, in order of their names. Names and SHA-256 hashes are recorded inside the database; a file that was changed, removed or added out of order after the fact is refused with `:conflict`, and `error.details` names it. `MarionetteDB.migrations/2` lists what is applied.
 
 MariaDB commits at every schema statement and cannot roll a migration back. So the library holds off new writes, copies every table to a scratch database, runs the files there as a temporary account that can reach nothing else, and puts the copy in place with one `RENAME TABLE`, which the server does wholly or not at all. The record of applied files is part of the copy and arrives with it, which is how a repeated call knows what an interrupted one achieved. The database keeps its name, accounts, grants and locks.
+
+### The migration lock
+
+Every migration runs under a lock that belongs to its database, on the database server, so at most one caller on any gateway node is migrating a database at a time. The lock is never waited for: a `migrate/4` that has something to apply while another caller holds the lock returns `:conflict` at once.
+
+`migrate/4` takes the lock for itself. An application that keeps the schema's version somewhere else needs more: nobody else may migrate between its check of that version, its migration and its record of the new one. `MarionetteDB.with_migration_lock/3` holds the lock around a function, and a `migrate/4` called inside it, by the same process, runs under the lock already held:
+
+```elixir
+MarionetteDB.with_migration_lock(db, context, fn ->
+  with :ok <- MyApp.check_version(site),
+       {:ok, _} <- MarionetteDB.migrate(db, context, files),
+       do: MyApp.commit_version(site)
+end)
+# {:ok, what the function returned}, or {:error, %MarionetteDB.Error{category: :conflict}} at once
+```
+
+- It is a different lock from the write hold. The write hold belongs to the session that makes the swap, which is opened for each migration; this one is held by a session of its own, for as long as the function runs, and holds no writer back.
+- It ends when the function returns or raises, when the calling process dies, and when the node or its connection is lost (the server then frees it within about 30 seconds).
+- It is taken on a database handle, so the database must exist: create it first with `open/3` and `create: true`. There is no lock for a key that has no database yet.
+- If the lock's session is lost while the function runs, a migration under it does not swap: the last thing it does before the swap is to look whether the lock is still held by the session that took it. Should the lock be lost after that look, the swap is made, and nobody can take the lock until that migration's session has ended.
+- A process started inside the function does not hold the lock.
+
+### Undoing a migration
+
+A migration that drops a column or a table destroys that data. So the tables a migration replaces are not dropped: the swap moves them to a database of their own, the **kept copy**, where they stay for `migration_keep_ms` (seven days by default; zero keeps nothing).
+
+```elixir
+{:ok, %{made_at: at, migrations: ["0001_init.sql"], precedes: "0002_drop.sql", size_bytes: n}} =
+  MarionetteDB.Admin.kept_copy(admin, id)
+
+{:ok, %{migrations: ["0001_init.sql"]}} = MarionetteDB.Admin.undo_migration(admin, id)
+```
+
+`MarionetteDB.Admin.undo_migration/2` **discards every write made since the migration**: it puts the kept tables back in place of the current ones with one `RENAME TABLE`, under the write hold and the migration lock. The record of applied files goes back with them, so a later `migrate/4` applies the files again. The tables that leave become the new kept copy, so a second undo undoes the first, once.
+
+- **One per database.** A later migration replaces the kept copy of the one before, and so does an undo. Only the last migration can be undone.
+- **Its name.** The kept copy is a database named the instance's `name_prefix`, `--`, 16 hex digits that identify the database, 8 random hex digits and `k`: `^<prefix>--[0-9a-f]{24}k$`, for example `vdb--5f0c2a9e41d87b3600c1e2f3k`. The scratch database a running migration works in has the same form ending in `c`. No other database of an instance has `--` in its name, so a backup script can leave out both by that prefix. A database of that form is a kept copy only if it holds a table named `marionettedb_kept`, whose `made_at` is when it was made; without one it is what an interrupted migration left.
+- **Out of the tenant's reach.** The tenant's accounts hold no grant on it, and tenant SQL may not name it or the tables `marionettedb_kept` and `marionettedb_kept_next`. The reader account can read it, so an administrator with `:read_content` can look inside it with `Admin.query/4`.
+- **Not charged to the tenant.** Size, file space and table count are measured on the tenant's own database only, so a kept copy never puts a database over its limits or makes its writes fail. It does take room on the storage host: up to the size of the database, for the period.
+- **Its end.** The reconciler removes a kept copy older than the period and reports `:kept_copy_expired`. Purging the database removes it at once. Suspending or deleting the database leaves it; a suspended database can be undone. Exports do not include it.
 
 ### Before the first migration: a two-step upgrade
 
@@ -127,12 +167,12 @@ As a safety net, a migration compares each table's last change time before and a
 | Calls on the read-write account (the default, also for reads) | Wait up to `busy_wait_ms`, then `:busy`. Nothing was applied, so they are safe to repeat |
 | Calls with `access: :read` | See the old tables until the swap, the new ones after. A read transaction that spans it may get `:conflict` |
 | A long read or an export | Delays the swap; beyond the time limit the migration returns `:busy` and changes nothing. An export that a swap reaches before its first read fails with `:conflict` |
-| A second `migrate/4` | Waits for the first, then applies only what is still missing |
+| A second `migrate/4` | `:conflict` at once if it has something to apply: the first holds the migration lock. With nothing left to apply it answers as usual |
 | Suspending, deleting or purging the database | Ends the migration, which returns `:conflict` and changes nothing. Once the call has returned the swap can no longer happen |
 | A dump by an operator (`mariadb-dump --single-transaction`) | Can cross the swap without an error. On MariaDB 12.3.4 a dump that listed the tables before the swap and read them after exited 0 with the new record of applied files and the changed tables, but without the tables the migration added. Do not rely on error 1412: compare the schema and `marionettedb_migrations` before and after each dump, and discard and repeat any dump where they differ |
 | Time | Grows with the amount of data, since every row is written twice (about 1.6 s for 200,000 rows of 500 bytes on a laptop). `migration_timeout_ms` (60 s) limits migration work. Rollback can hold writers longer and checking the outcome can delay the answer |
 | A node that lost power in the middle of a write | The server may keep its session, and with it the one write connection and the hold, until `wait_timeout`. Suspending and resuming the database ends it |
-| Space | The server briefly holds two copies, and the size quota does not count the second |
+| Space | The server briefly holds three copies, and two for as long as the kept copy stays. The size quota counts only the database itself |
 
 ### Not supported
 
@@ -245,7 +285,7 @@ Every call returns `{:ok, value}` or `{:error, %MarionetteDB.Error{}}`; none rai
 | Registry down | Databases used within the last `registry_ttl_ms` (5 s) keep working; then `:unavailable` | Nothing to repair |
 | Node at `max_concurrent_executions` | `:busy` after `busy_wait_ms` | Clears by itself |
 | The calling process is killed mid-statement | (no caller) | The server session is ended at once |
-| A node or connection dies during a migration | `:unavailable`, `:timeout` or the true result, read back from the database; `:outcome_unknown` only if that read fails too | The server ends the hold with the session, so writes go on. Repeat the call with the same files. Copies left behind are dropped by the next migration, the reconciler or a purge |
+| A node or connection dies during a migration | `:unavailable`, `:timeout` or the true result, read back from the database; `:outcome_unknown` only if that read fails too | The server ends the hold with the session, so writes go on. Repeat the call with the same files. Until the interrupted call has answered and the server has ended its session, which can take up to `migration_timeout_ms`, another caller's repeat gets `:conflict`: try again. Copies left behind are dropped by the next migration, the reconciler or a purge |
 | A worker dies while creating or purging a database | `:unavailable` for that call | The next `open/3` with `create: true` finishes a creation; the maintenance worker finishes a purge |
 
 These are tested by breaking the connection at every point of a write, a transaction, a schema change, a creation, a purge, a keyed write and a migration in turn ([test/fault_test.exs](https://github.com/jtippett/marionettedb/blob/main/test/fault_test.exs), [test/migrate_fault_test.exs](https://github.com/jtippett/marionettedb/blob/main/test/migrate_fault_test.exs)).
@@ -281,7 +321,8 @@ mix test test/migrate_fault_test.exs --only server_crash    # kills and restarts
 | `lib/marionettedb/adapter/mariadb/conn.ex` | The only module that uses `MyXQL.Client` |
 | `lib/marionettedb/adapter/mariadb/dump.ex` | The streaming exporter |
 | `lib/marionettedb/adapter/mariadb/hold.ex` | The write hold |
-| `lib/marionettedb/adapter/mariadb/copy_swap.ex` | Copying a database, running files on the copy, swapping it in |
+| `lib/marionettedb/adapter/mariadb/copy_swap.ex` | Copying a database, running files on the copy, swapping it in; the kept copy and putting it back |
+| `lib/marionettedb/lock.ex` | The migration lock |
 | `lib/marionettedb/migrations.ex`, `lib/marionettedb/migrator.ex` | The rules for migration files; running one and settling its outcome |
 | `lib/marionettedb/registry/` | Registry implementations |
 | `lib/marionettedb/admin.ex` | Administrative API |
