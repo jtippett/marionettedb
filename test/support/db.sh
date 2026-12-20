@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Starts the MariaDB server the test suite needs, on 127.0.0.1:3307.
+# MARIONETTEDB_TEST_CONTAINER and MARIONETTEDB_TEST_PORT choose another name and port,
+# for this script and for the suite, to leave an existing server alone.
 # Usage: test/support/db.sh        (start if not running)
 #        test/support/db.sh fresh  (recreate with empty data)
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-name=marionettedb-test
+name="${MARIONETTEDB_TEST_CONTAINER:-marionettedb-test}"
+port="${MARIONETTEDB_TEST_PORT:-3307}"
 if [ "${1:-}" = "fresh" ]; then docker rm -f "$name" >/dev/null 2>&1 || true; fi
 
 # A private certificate authority and a server certificate for "localhost", so the
@@ -26,7 +29,7 @@ if [ ! -f "$tls/server-cert.pem" ]; then
 fi
 if ! docker ps --format '{{.Names}}' | grep -qx "$name"; then
   docker rm -f "$name" >/dev/null 2>&1 || true
-  docker run -d --name "$name" -p 127.0.0.1:3307:3306 \
+  docker run -d --name "$name" -p "127.0.0.1:$port:3306" \
     -e MARIADB_ROOT_PASSWORD=test-root -e MARIADB_ROOT_HOST=% \
     -v "$here/my.cnf":/etc/mysql/conf.d/marionettedb.cnf:ro \
     -v "$tls":/etc/mysql/tls:ro \

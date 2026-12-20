@@ -85,7 +85,7 @@ defmodule MarionetteDB.ExportTest do
 
     {out, 0} =
       System.shell(
-        "docker exec -i marionettedb-test mariadb -h127.0.0.1 -uroot -ptest-root #{target} < '#{path}' 2>&1"
+        "docker exec -i #{container()} mariadb -h127.0.0.1 -uroot -ptest-root #{target} < '#{path}' 2>&1"
       )
 
     assert out == ""
@@ -274,5 +274,366 @@ defmodule MarionetteDB.ExportTest do
     assert {:error, %Error{category: :unavailable}} = Admin.export(admin, db.id, :broken)
     assert {:error, %Error{category: :not_found}} = Admin.export(admin, db.id, :unconfigured)
     assert {:error, %Error{category: :not_found}} = Admin.export(admin, "missing", :probe)
+  end
+
+  describe "an export under a migration or under writes" do
+    alias MarionetteDB.Adapter.MariaDB
+    alias MarionetteDB.{Instance, Migrations}
+
+    @rev1 {"0001_init.sql",
+           "CREATE TABLE notes (id INT PRIMARY KEY AUTO_INCREMENT, body VARCHAR(99)); INSERT INTO notes (body) VALUES ('first');"}
+
+    # A migration run on the adapter that stops once the copy is rebuilt, just
+    # before the swap, until it is sent :swap.
+    defp paused_migration(name, files) do
+      node = Instance.fetch!(VDB.Test)
+      {:ok, files} = Migrations.parse(files, node.policy)
+      limits = %{timeout_ms: 60_000, cancel_grace_ms: 300, max_rows: 100, max_result_bytes: 4096}
+      options = %{deadline: System.monotonic_time(:millisecond) + 60_000, max_tables: nil, limits: limits}
+      test = self()
+
+      Task.async(fn ->
+        ready = fn ->
+          send(test, {:ready, self()})
+          receive do: (:swap -> :ok)
+        end
+
+        MariaDB.migrate(node.host, name, &Migrations.pending(&1, files), ready, options, fn _ -> :ok end)
+      end)
+    end
+
+    # An export run on the adapter that stops at the first write starting with
+    # `at`, until it is sent :go. By default that is the header: by then it has
+    # taken its snapshot and listed the tables. Returns the export's answer and
+    # what it wrote.
+    defp paused_export(name, at \\ "-- MarionetteDB") do
+      host = Instance.fetch!(VDB.Test).host
+      test = self()
+
+      Task.async(fn ->
+        write = fn data ->
+          if Process.get(:paused) == nil and String.starts_with?(IO.iodata_to_binary(data), at) do
+            Process.put(:paused, true)
+            send(test, {if(Process.get(:dump), do: :paused, else: :header), self()})
+            receive do: (:go -> :ok)
+          end
+
+          Process.put(:dump, [Process.get(:dump, []), data])
+          :ok
+        end
+
+        result = MariaDB.export(host, name, write, fn _ -> :ok end)
+        {result, IO.iodata_to_binary(Process.get(:dump, []))}
+      end)
+    end
+
+    # Waits until a RENAME on this database waits for a lock.
+    defp rename_waiting(name, attempts \\ 1_000) do
+      %{rows: [[waiting]]} =
+        root!(
+          "SELECT COUNT(*) FROM information_schema.processlist WHERE info LIKE '%RENAME TABLE%#{name}%' " <>
+            "AND state = 'Waiting for table metadata lock' AND id <> CONNECTION_ID()"
+        )
+
+      cond do
+        waiting > 0 -> :ok
+        attempts == 0 -> flunk("no RENAME is waiting")
+        true -> Process.sleep(10) && rename_waiting(name, attempts - 1)
+      end
+    end
+
+    defp conflict?({:error, %{error: {:schema_changed, _}}}), do: true
+    defp conflict?({:error, %{error: {:engine, 1412, _}}}), do: true
+    defp conflict?(_), do: false
+
+    # Found by an audit: an export that took its snapshot after the copy was
+    # rebuilt and before the swap listed the old tables and read the new ones,
+    # and answered :ok without the table the migration added.
+    for {shape, sql} <- [
+          {"adds a table and alters one",
+           "ALTER TABLE notes ADD COLUMN tag VARCHAR(20); CREATE TABLE tags (id INT PRIMARY KEY, name VARCHAR(20)); INSERT INTO tags VALUES (1, 'x');"},
+          {"only adds a table",
+           "CREATE TABLE tags (id INT PRIMARY KEY, name VARCHAR(20)); INSERT INTO tags VALUES (1, 'x');"},
+          {"only alters a table", "ALTER TABLE notes ADD COLUMN tag VARCHAR(20) DEFAULT 'new';"},
+          {"only changes rows", "UPDATE notes SET body = 'changed';"}
+        ] do
+      test "a swap between the rebuild and the export's first read fails it, when the migration #{shape}",
+           c do
+        rev2 = {"0002_next.sql", unquote(sql)}
+        assert {:ok, %{applied: ["0001_init.sql"]}} = MarionetteDB.migrate(c.db, c.ctx, [@rev1])
+        assert {:ok, %{tables: 1, rows: 1}} = Admin.export(c.admin, c.db.id, :local)
+
+        migration = paused_migration(c.name, [@rev1, rev2])
+        assert_receive {:ready, migrator}, 30_000
+        export = paused_export(c.name)
+        assert_receive {:header, exporter}, 10_000
+
+        send(migrator, :swap)
+        assert {:ok, ["0002_next.sql"], _} = Task.await(migration, 30_000)
+        send(exporter, :go)
+        {result, dump} = Task.await(export, 30_000)
+
+        assert conflict?(result), "a torn export: #{inspect(result)}\n#{dump}"
+
+        # An export after the migration is whole.
+        assert {:ok, %{location: path}} = Admin.export(c.admin, c.db.id, :local)
+        after_swap = File.read!(path)
+        assert after_swap =~ "CREATE TABLE `notes`"
+        assert after_swap =~ "CREATE TABLE `tags`" == (unquote(sql) =~ "CREATE TABLE tags")
+        assert after_swap =~ "`tag`" == (unquote(sql) =~ "ADD COLUMN tag")
+        assert after_swap =~ "'changed'" == (unquote(sql) =~ "UPDATE notes")
+        refute after_swap =~ Migrations.table()
+      end
+    end
+
+    # The first migration creates the record, so there is none to compare.
+    test "the first migration of all, landing before the first read, fails it", c do
+      for sql <- [
+            "CREATE TABLE notes (id INT PRIMARY KEY, body VARCHAR(99))",
+            "INSERT INTO notes VALUES (1, 'first')"
+          ],
+          do: {:ok, _} = MarionetteDB.query(c.db, c.ctx, sql)
+
+      migration = paused_migration(c.name, [{"0001_first.sql", "UPDATE notes SET body = 'changed';"}])
+      assert_receive {:ready, migrator}, 30_000
+      export = paused_export(c.name, "CREATE TABLE `notes`")
+      assert_receive {:paused, exporter}, 10_000
+      send(migrator, :swap)
+      assert {:ok, ["0001_first.sql"], _} = Task.await(migration, 30_000)
+      send(exporter, :go)
+      {result, dump} = Task.await(export, 30_000)
+      assert conflict?(result), "a torn export: #{inspect(result)}\n#{dump}"
+    end
+
+    # Found by a review: the swap's RENAME takes its locks by name, byte by byte.
+    # It held the record, which the export read last, and waited for a table the
+    # export had read; the server ended the export as a deadlock's victim. The
+    # tables here sort before the record, after it, on both sides of it, and in
+    # another order by collation than by byte.
+    for tables <- [~w(alpha), ~w(notes), ~w(alpha notes), ~w(items item_tags)], migrated? <- [true, false] do
+      test "a migration that queues behind it leaves it whole: #{Enum.join(tables, ", ")}, " <>
+             if(migrated?, do: "migrated before", else: "never migrated"),
+           c do
+        tables = unquote(tables)
+
+        create =
+          for t <- tables,
+              do:
+                "CREATE TABLE #{t} (id INT PRIMARY KEY, body VARCHAR(99)); INSERT INTO #{t} VALUES (1, 'first');"
+
+        change = Enum.map_join(tables, " ", &"UPDATE #{&1} SET body = 'changed';")
+        init = {"0001_init.sql", Enum.join(create, " ")}
+
+        files =
+          if unquote(migrated?) do
+            assert {:ok, _} = MarionetteDB.migrate(c.db, c.ctx, [init])
+            [init, {"0002_next.sql", change}]
+          else
+            root_client!(c.name, elem(init, 1))
+            [{"0001_first.sql", change}]
+          end
+
+        export = paused_export(c.name, "INSERT INTO")
+        assert_receive {:paused, exporter}, 10_000
+        migration = Task.async(fn -> MarionetteDB.migrate(c.db, c.ctx, files) end)
+        rename_waiting(c.name)
+        send(exporter, :go)
+        {result, dump} = Task.await(export, 30_000)
+        assert {:ok, %{tables: n, rows: n}} = result
+        assert n == length(tables)
+        for t <- tables, do: assert(dump =~ "INSERT INTO `#{t}` (`id`, `body`) VALUES\n(1,'first');")
+        refute dump =~ "changed"
+        assert {:ok, %{applied: [_]}} = Task.await(migration, 60_000)
+      end
+    end
+
+    test "Admin.export answers :ok with a migration queued behind it", c do
+      defmodule Paused do
+        @behaviour MarionetteDB.Export
+        def open(pid, _), do: {:ok, pid}
+
+        def write(pid, data) do
+          if String.starts_with?(IO.iodata_to_binary(data), "INSERT INTO") do
+            send(pid, {:paused, self()})
+            receive do: (:go -> :ok)
+          end
+
+          :ok
+        end
+
+        def commit(_), do: {:ok, "paused"}
+        def abort(_), do: :ok
+      end
+
+      {:ok, _} =
+        start_supervised(
+          {MarionetteDB,
+           name: VDB.PausedExport,
+           registry: {MarionetteDB.Registry.Ecto, MarionetteDB.TestRepo},
+           host: host_opts(),
+           master_key: master_key(),
+           export_destinations: %{paused: {Paused, self()}},
+           maintenance_interval_ms: nil}
+        )
+
+      assert {:ok, _} = MarionetteDB.migrate(c.db, c.ctx, [@rev1])
+      admin = Admin.Context.new(VDB.PausedExport, principal: "ops", capabilities: [:inventory, :operate])
+      export = Task.async(fn -> Admin.export(admin, c.db.id, :paused) end)
+      assert_receive {:paused, exporter}, 10_000
+      files = [@rev1, {"0002_next.sql", "UPDATE notes SET body = 'changed';"}]
+      migration = Task.async(fn -> MarionetteDB.migrate(c.db, c.ctx, files) end)
+      rename_waiting(c.name)
+      send(exporter, :go)
+      assert {:ok, %{location: "paused", tables: 1, rows: 1}} = Task.await(export, 30_000)
+      assert {:ok, %{applied: ["0002_next.sql"]}} = Task.await(migration, 60_000)
+    end
+
+    # Found by a review: information_schema leaves out a table that a waiting
+    # RENAME holds, once the export holds a table itself. The export took that for
+    # a table of generated columns and wrote its rows as empty tuples.
+    test "a table held by a waiting RENAME is written whole", c do
+      alias MarionetteDB.Adapter.MariaDB.Conn
+
+      # By the tenant: the export has read `accounts` and comes to `user_roles`,
+      # which the RENAME holds while it waits for a reader of `zzz`.
+      root_client!(c.name, """
+      CREATE TABLE accounts (id INT PRIMARY KEY);
+      CREATE TABLE user_roles (id INT PRIMARY KEY, role VARCHAR(20));
+      CREATE TABLE users (id INT PRIMARY KEY);
+      CREATE TABLE zzz (id INT PRIMARY KEY);
+      INSERT INTO user_roles VALUES (1, 'admin'), (2, 'guest');
+      """)
+
+      {:ok, reader} = direct(VDB.Test, c.db, :read)
+      {:ok, _} = Conn.command(reader, "START TRANSACTION")
+      {:ok, _} = Conn.command(reader, "SELECT * FROM zzz")
+      export = paused_export(c.name, "CREATE TABLE `user_roles`")
+      assert_receive {:paused, exporter}, 10_000
+
+      rename =
+        Task.async(fn ->
+          sql =
+            "RENAME TABLE `#{c.name}`.user_roles TO `#{c.name}`.other, `#{c.name}`.zzz TO `#{c.name}`.zzz2"
+
+          direct_sql(VDB.Test, c.db, "SET STATEMENT lock_wait_timeout = 2 FOR " <> sql)
+        end)
+
+      rename_waiting(c.name)
+      send(exporter, :go)
+      {result, dump} = Task.await(export, 30_000)
+      assert {:error, {:engine, 1205, _}} = Task.await(rename, 30_000)
+      Conn.close(reader)
+      assert {:ok, %{tables: 4, rows: 2}} = result
+      assert dump =~ "INSERT INTO `user_roles` (`id`, `role`) VALUES\n(1,'admin'),\n(2,'guest');"
+    end
+
+    test "a table held by a migration's waiting swap is written whole", c do
+      alias MarionetteDB.Adapter.MariaDB.Conn
+
+      init =
+        {"0001_init.sql",
+         "CREATE TABLE items (id INT PRIMARY KEY, v INT); CREATE TABLE item_tags (id INT PRIMARY KEY, tag VARCHAR(20)); " <>
+           "CREATE TABLE item_zzz (id INT PRIMARY KEY); INSERT INTO items VALUES (1, 1); " <>
+           "INSERT INTO item_tags VALUES (1, 'red'), (2, 'green');"}
+
+      assert {:ok, _} = MarionetteDB.migrate(c.db, c.ctx, [init])
+      {:ok, reader} = direct(VDB.Test, c.db, :read)
+      {:ok, _} = Conn.command(reader, "START TRANSACTION")
+      {:ok, _} = Conn.command(reader, "SELECT * FROM item_zzz")
+      export = paused_export(c.name, "CREATE TABLE `item_tags`")
+      assert_receive {:paused, exporter}, 10_000
+      files = [init, {"0002_next.sql", "UPDATE items SET v = v + 100;"}]
+      migration = Task.async(fn -> MarionetteDB.migrate(c.db, c.ctx, files) end)
+      rename_waiting(c.name)
+      send(exporter, :go)
+      {result, dump} = Task.await(export, 30_000)
+      Conn.close(reader)
+      assert {:ok, %{tables: 3, rows: 3}} = result
+      assert dump =~ "INSERT INTO `item_tags` (`id`, `tag`) VALUES\n(1,'red'),\n(2,'green');"
+      assert dump =~ "INSERT INTO `items` (`id`, `v`) VALUES\n(1,1);"
+      assert {:ok, %{applied: ["0002_next.sql"]}} = Task.await(migration, 60_000)
+    end
+
+    test "writes that change no definition do not disturb it", c do
+      for sql <- [
+            "CREATE TABLE a (id INT PRIMARY KEY AUTO_INCREMENT, v INT)",
+            "CREATE TABLE b (id INT PRIMARY KEY, v INT)",
+            "INSERT INTO a (v) VALUES (1), (2)",
+            "INSERT INTO b VALUES (1, 1)"
+          ],
+          do: {:ok, _} = MarionetteDB.query(c.db, c.ctx, sql)
+
+      export = paused_export(c.name)
+      assert_receive {:header, exporter}, 10_000
+
+      # Inserts that move a counter, an update, a delete, and the first write with a
+      # retry key, which creates the library's own table.
+      for {sql, opts} <- [
+            {"INSERT INTO a (v) VALUES (3)", []},
+            {"UPDATE b SET v = 2", []},
+            {"DELETE FROM a WHERE v = 1", []},
+            {"INSERT INTO b VALUES (2, 2)", [retry_key: "first-key"]}
+          ],
+          do: assert({:ok, _} = MarionetteDB.query(c.db, c.ctx, sql, [], opts))
+
+      send(exporter, :go)
+      {result, dump} = Task.await(export, 30_000)
+      assert {:ok, %{tables: 2, rows: 3}} = result
+      # The snapshot from before the writes.
+      assert dump =~ "(1,1)" and dump =~ "(2,2)" and not (dump =~ "(3,3)")
+      refute dump =~ "marionettedb_"
+    end
+
+    # Found by a review: the counter was taken out of the whole definition, so a
+    # name or a comment holding the same text could change unseen.
+    test "only the table's own counter may move while it runs", c do
+      fresh = fn ->
+        for sql <- [
+              "DROP TABLE IF EXISTS t",
+              "CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, `n AUTO_INCREMENT=17` INT " <>
+                "COMMENT 'was AUTO_INCREMENT=17') COMMENT='next AUTO_INCREMENT=17'",
+              "INSERT INTO t (`n AUTO_INCREMENT=17`) VALUES (1)"
+            ],
+            do: {:ok, _} = MarionetteDB.query(c.db, c.ctx, sql)
+      end
+
+      fresh.()
+      export = paused_export(c.name)
+      assert_receive {:header, exporter}, 10_000
+      {:ok, _} = MarionetteDB.query(c.db, c.ctx, "INSERT INTO t (`n AUTO_INCREMENT=17`) VALUES (2), (3)")
+      send(exporter, :go)
+      {result, dump} = Task.await(export, 30_000)
+      assert {:ok, %{tables: 1, rows: 1}} = result
+      assert dump =~ "AUTO_INCREMENT=2 "
+      assert dump =~ "`n AUTO_INCREMENT=17`" and dump =~ "'was AUTO_INCREMENT=17'"
+
+      for change <- [
+            "ALTER TABLE t RENAME COLUMN `n AUTO_INCREMENT=17` TO `n AUTO_INCREMENT=18`",
+            "ALTER TABLE t MODIFY `n AUTO_INCREMENT=17` INT COMMENT 'was AUTO_INCREMENT=18'",
+            "ALTER TABLE t COMMENT = 'next AUTO_INCREMENT=18'"
+          ] do
+        fresh.()
+        export = paused_export(c.name)
+        assert_receive {:header, exporter}, 10_000
+        assert {:ok, _} = MarionetteDB.query(c.db, c.ctx, change)
+        send(exporter, :go)
+        {result, dump} = Task.await(export, 30_000)
+        assert conflict?(result), "#{change}: #{inspect(result)}\n#{dump}"
+      end
+    end
+
+    test "a table created or renamed by the tenant while it runs fails it", c do
+      for change <- ["CREATE TABLE later (id INT)", "RENAME TABLE b TO bb"] do
+        {:ok, _} = MarionetteDB.query(c.db, c.ctx, "CREATE TABLE IF NOT EXISTS a (id INT)")
+        {:ok, _} = MarionetteDB.query(c.db, c.ctx, "CREATE TABLE IF NOT EXISTS b (id INT)")
+        export = paused_export(c.name)
+        assert_receive {:header, exporter}, 10_000
+        assert {:ok, _} = MarionetteDB.query(c.db, c.ctx, change)
+        send(exporter, :go)
+        {result, _} = Task.await(export, 30_000)
+        assert conflict?(result) or match?({:error, %{error: {:engine, 1146, _}}}, result), change
+        {:ok, _} = MarionetteDB.query(c.db, c.ctx, "DROP TABLE IF EXISTS later, bb")
+      end
+    end
   end
 end

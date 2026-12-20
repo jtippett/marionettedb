@@ -3,12 +3,16 @@ defmodule MarionetteDB.TestSupport do
   alias MarionetteDB.Adapter.MariaDB.Conn
   alias MarionetteDB.{Host, Instance}
 
+  # The same variables choose the server in test/support/db.sh.
+  def port, do: String.to_integer(System.get_env("MARIONETTEDB_TEST_PORT", "3307"))
+  def container, do: System.get_env("MARIONETTEDB_TEST_CONTAINER", "marionettedb-test")
+
   def host_opts do
     [
       id: "test-host",
       # The test server's certificate names "localhost"; see test/support/db.sh.
       hostname: "localhost",
-      port: 3307,
+      port: port(),
       ssl: [cacertfile: tls_file("ca.pem")],
       account_host: "%",
       provisioner: [username: "vdb_prov", password: "prov-pw"],
@@ -70,7 +74,7 @@ defmodule MarionetteDB.TestSupport do
     {out, status} =
       System.cmd(
         "docker",
-        ~w(exec -i marionettedb-test mariadb -h127.0.0.1 -uroot -ptest-root --batch --raw) ++
+        ["exec", "-i", container() | ~w(mariadb -h127.0.0.1 -uroot -ptest-root --batch --raw)] ++
           [database, "-e", sql],
         stderr_to_stdout: true
       )

@@ -33,6 +33,8 @@ defmodule MarionetteDB do
     Filter,
     Handle,
     Instance,
+    Migrations,
+    Migrator,
     Policy,
     Provisioner,
     Result,
@@ -272,10 +274,158 @@ defmodule MarionetteDB do
     end
   end
 
+  @doc """
+  Brings the database's schema up to date with a list of migration files, given
+  as `{name, sql}` pairs. Files already applied are skipped; the others run in
+  order of their names. Either all of them take effect or none.
+
+      files = [
+        {"migrations/0001_init.sql", "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT);"},
+        {"migrations/0002_index.sql", "CREATE INDEX by_body ON notes (body(20));"}
+      ]
+
+      {:ok, %{applied: ["migrations/0001_init.sql", "migrations/0002_index.sql"]}} =
+        MarionetteDB.migrate(db, context, files)
+
+      {:ok, %{applied: []}} = MarionetteDB.migrate(db, context, files)
+
+  Always pass every file, not only the new ones. The name and SHA-256 of each
+  applied file are recorded inside the database, and the call is refused with
+  `:conflict` if an applied file is missing or has changed by even a byte, or if a
+  new one sorts before one already applied. Names are compared byte by byte, so
+  number them with leading zeros. `error.details` is `%{reason: reason, file: name}`.
+
+  ## How it works
+
+  MariaDB commits at each schema statement, so a failed migration cannot be rolled
+  back. Instead the files run on a copy:
+
+    1. New writes to the database are held off, on every gateway node, and those
+       running are waited for.
+    2. Every table is copied, with its rows, to a scratch database.
+    3. The files run there, as a temporary account that can reach nothing else.
+    4. One `RENAME TABLE` statement puts the copy in place of the old tables. The
+       server does all of it or none of it, also if it crashes meanwhile.
+
+  If anything fails before step 4 the database is as it was. If the answer to
+  step 4 is lost, the record of applied files says what happened and the call
+  answers accordingly. Only if that cannot be read either is the result
+  `:outcome_unknown`; calling again with the same files is then safe.
+
+  ## What others see meanwhile
+
+  Calls on the read-write account, which is the default for reads too, wait up to
+  `busy_wait_ms` and then return `:busy`. Calls with `access: :read` see the old
+  tables until the swap and the new ones after it; a read transaction that spans
+  the swap may get `:conflict`. A second `migrate/4` waits for the first and then
+  applies only what is still missing. A read or export that runs for long delays
+  the swap, and past the time limit makes the call return `:busy`. Suspending,
+  deleting or purging the database ends the migration, which then returns
+  `:conflict`; once that call has returned, the swap can no longer happen.
+
+  The hold belongs to one session on the server. If this node dies, the server
+  ends it and writes go on, with nothing changed.
+
+  ## Before the first migration: upgrade in two steps
+
+  The hold stops only writers that ask for it, as every release from this one on
+  does. **A write from an older release is not held back, and can be lost** when
+  the tables are swapped. So:
+
+    1. Deploy this release to every node that uses the registry, and make sure none
+       of the older ones is still running, including workers and consoles.
+    2. Only then let anything call `migrate/4`.
+
+  The same goes for rolling back: stop calling `migrate/4` first. Anything else
+  that writes to the tenant databases without this library, such as an operator's
+  client or a restore script, must be stopped during a migration. A migration
+  that notices such a write gives up with `:conflict`, but it misses many.
+
+  ## Limits
+
+    * Time and space: copying takes time in proportion to the data, writes are
+      held for all of it, and the server briefly needs room for a second copy.
+      The policy's `migration_timeout_ms` limits the work. A server rollback can
+      keep writes waiting longer and checking the outcome can take extra time.
+    * Files hold the same SQL as `query/5` accepts, with `;` between statements.
+      Not supported: parameters, `START TRANSACTION` and `COMMIT`, `DELIMITER`,
+      and views, triggers, procedures, events and sequences.
+    * A database in which an operator made a view, sequence or system-versioned
+      table is refused with `:unsupported_sql`, as is a table that has rows but only
+      generated columns. With a trigger the swap fails and nothing changes.
+    * Exports hold the tables and rows but not the record of applied files.
+
+  ## Options
+
+    * `:timeout` (milliseconds), which may only tighten `migration_timeout_ms`.
+      Finding out what became of an interrupted migration may take some seconds more.
+  """
+  @spec migrate(db(), Context.t(), [{String.t(), String.t()}], keyword()) ::
+          {:ok, %{applied: [String.t()]}} | {:error, Error.t()}
+  def migrate(%Handle{} = db, %Context{} = context, files, opts \\ []) do
+    instance = Instance.fetch!(context.instance)
+    policy = instance.policy
+
+    # Most calls find nothing to do or a file to refuse. Those need no hold.
+    with {:ok, files} <- Migrations.parse(files, policy),
+         {:ok, applied} <- applied(instance, db, context),
+         {:ok, [_ | _] = pending} <- Migrations.pending(Enum.map(applied, &{&1.name, &1.sha256}), files),
+         {:ok, record} <- record(instance, db, context, true),
+         statements = for(file <- pending, sql <- file.statements, do: {sql, []}),
+         {:ok, record} <- quota(instance, record, statements, true),
+         limits = limits(policy, opts, policy.migration_timeout_ms, :write),
+         {:ok, names} <- Migrator.run(instance, record, files, Enum.map(pending, & &1.name), limits) do
+      {:ok, %{applied: names}}
+    else
+      {:ok, []} -> {:ok, %{applied: []}}
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc """
+  The migration files applied to the database, in order, each with its `:name`,
+  the `:sha256` of its bytes and when it was applied (UTC).
+  """
+  @spec migrations(db(), Context.t()) ::
+          {:ok, [%{name: String.t(), sha256: binary(), applied_at: NaiveDateTime.t()}]} | {:error, Error.t()}
+  def migrations(%Handle{} = db, %Context{} = context),
+    do: applied(Instance.fetch!(context.instance), db, context)
+
+  # Built here, like describe/2, because tenant SQL may not name the table.
+  defp applied(instance, db, context) do
+    policy = instance.policy
+
+    limits = %{
+      limits(policy, [], policy.query_timeout_ms, :read)
+      | max_rows: 10_000,
+        max_result_bytes: 16_777_216
+    }
+
+    request = %{
+      mode: :batch,
+      statements: [{"SELECT name, sha256, applied_at FROM #{Migrations.table()} ORDER BY position", []}],
+      kind: :read,
+      limits: limits,
+      retry_key: nil
+    }
+
+    case execute(instance, db, context, request) do
+      {:ok, [%{rows: rows}]} ->
+        {:ok, Enum.map(rows, fn [name, hash, at] -> %{name: name, sha256: hash, applied_at: at} end)}
+
+      # Never migrated.
+      {:error, %Error{code: 1146}} ->
+        {:ok, []}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
   # ---- registry outages ---------------------------------------------------
   # Every public call answers with a tagged tuple even when the registry is down.
 
-  defoverridable open: 3, query: 5, transaction: 4, describe: 2
+  defoverridable open: 3, query: 5, transaction: 4, describe: 2, migrate: 4, migrations: 2
 
   def open(a0, a1, a2) do
     super(a0, a1, a2)
@@ -296,6 +446,18 @@ defmodule MarionetteDB do
   end
 
   def describe(a0, a1) do
+    super(a0, a1)
+  rescue
+    MarionetteDB.RegistryError -> MarionetteDB.RegistryError.unavailable()
+  end
+
+  def migrate(a0, a1, a2, a3) do
+    super(a0, a1, a2, a3)
+  rescue
+    MarionetteDB.RegistryError -> MarionetteDB.RegistryError.unavailable()
+  end
+
+  def migrations(a0, a1) do
     super(a0, a1)
   rescue
     MarionetteDB.RegistryError -> MarionetteDB.RegistryError.unavailable()

@@ -37,6 +37,22 @@ defmodule MarionetteDB.PrimaryKeyTest do
     assert :ok = MariaDB.check_host(Host.new(host_opts()))
   end
 
+  test "migration preserves foreign keys and the retry ledger when primary keys are required" do
+    root!("SET GLOBAL innodb_force_primary_key = ON")
+    ctx = Context.new(VDB.Test, tenant_id: unique("tenant"))
+    {:ok, db} = MarionetteDB.open(ctx, "pk", create: true)
+    init = {"1", "CREATE TABLE parent (id INT PRIMARY KEY)"}
+    assert {:ok, %{applied: ["1"]}} = MarionetteDB.migrate(db, ctx, [init])
+    insert = "INSERT INTO parent VALUES (1)"
+    assert {:ok, original} = MarionetteDB.query(db, ctx, insert, [], retry_key: "one")
+
+    child = {"2", "CREATE TABLE child (id INT PRIMARY KEY, FOREIGN KEY (id) REFERENCES parent(id))"}
+    assert {:ok, %{applied: ["2"]}} = MarionetteDB.migrate(db, ctx, [init, child])
+    assert {:ok, ^original} = MarionetteDB.query(db, ctx, insert, [], retry_key: "one")
+    assert {:ok, _} = MarionetteDB.query(db, ctx, "INSERT INTO child VALUES (1)")
+    assert {:error, %Error{code: 1452}} = MarionetteDB.query(db, ctx, "INSERT INTO child VALUES (2)")
+  end
+
   test "with the variable on, the check passes and tables need a primary key", %{strict: strict} do
     root!("SET GLOBAL innodb_force_primary_key = ON")
     assert :ok = MariaDB.check_host(strict)

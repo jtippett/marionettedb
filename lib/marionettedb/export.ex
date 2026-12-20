@@ -5,8 +5,9 @@ defmodule MarionetteDB.Export do
   The export is synchronous and reads one consistent snapshot, so the dump is a
   single point in time while the database stays in use. Nothing is suspended,
   so an export cannot undo an operator's suspension, and several can run at
-  once. If the tenant changes a table's definition during the export, the
-  export fails with `:conflict` and can simply be run again. The result reports
+  once. If the tenant creates, drops, renames or alters a table during the
+  export, or a migration swaps in new tables, the export fails with
+  `:conflict` and can simply be run again. The result reports
   `:max_statement_bytes`, the size of the largest statement in the dump, which
   is what `max_allowed_packet` must allow when loading it.
 

@@ -172,7 +172,7 @@ defmodule MarionetteDB.RegistryTest do
         name: nil,
         hostname: "localhost",
         ssl: [cacertfile: MarionetteDB.TestSupport.tls_file("ca.pem")],
-        port: 3307,
+        port: MarionetteDB.TestSupport.port(),
         username: "root",
         password: "test-root",
         database: database,
